@@ -13,13 +13,14 @@ Local development client
   └── FastAPI application (Uvicorn, port 8000)
         ├── Startup initializes SQLAlchemy metadata in SQLite
         ├── /accounts → Account CRUD routes and Pydantic schemas
+        ├── POST /datasets/upload → bounded CSV inspection report
         └── GET /health → app status and database connectivity status
 
 SQLite database (default: backend/intentiq.db)
   └── accounts table
 ```
 
-The frontend and backend run as separate local applications. The API enables CORS for `http://127.0.0.1:5173` and `http://localhost:5173`. The login and registration forms validate input in the browser only; they make no API calls and do not save credentials. The FastAPI lifespan creates missing database tables on startup. `GET /health` reports app status separately from database connectivity and does not return driver error details. There is currently no authentication, shared configuration, or production CORS configuration.
+The frontend and backend run as separate local applications. The API enables CORS for `http://127.0.0.1:5173` and `http://localhost:5173`. The login and registration forms validate input in the browser only; they make no API calls and do not save credentials. The FastAPI lifespan creates missing database tables on startup. `GET /health` reports app status separately from database connectivity and does not return driver error details. The dataset router validates and summarizes CSV content without importing it into the Account database or retaining it beyond the request. A pure ASGI request-size guard runs before multipart parsing for this endpoint, enforcing a 10 MiB file allowance plus 64 KiB multipart overhead by counting actual request bytes as well as checking any declared `Content-Length`; a declared over-limit body is rejected after the bounded read, while actual over-limit bytes are rejected immediately. It spools the request body with a 64 KiB in-memory threshold and closes that temporary resource on success, rejection, disconnect, and application errors. The request spool and SQLite duplicate index can briefly write uploaded data to operating-system temporary storage; both are closed at request completion. A single oversized ASGI receive message may already have been allocated by the server before inspection; deploy with a compatible server or reverse-proxy body limit for network-edge protection. Starlette's parser spools file parts to temporary storage and closes them on parse failure; the endpoint closes its `UploadFile` in all handler outcomes. There is currently no authentication, shared configuration, or production CORS configuration.
 
 ## Implemented components
 
@@ -32,23 +33,27 @@ The frontend and backend run as separate local applications. The API enables COR
 
 ### Backend
 
-- `backend/app/main.py` creates the FastAPI application, configures local CORS, initializes the database at startup, and registers the account routes and `GET /health`.
+- `backend/app/main.py` creates the FastAPI application, applies the dataset request-size guard before multipart parsing, configures local CORS, initializes the database at startup, and registers the account and dataset routers plus `GET /health`.
 - `backend/app/api/accounts.py` implements account creation, listing, retrieval, full replacement, and deletion. It maps missing records to 404 and website uniqueness conflicts to 409.
+- `backend/app/api/datasets.py` accepts bounded multipart file uploads, enforces the 10 MiB file read limit, closes the upload in a `finally` block, and maps CSV validation errors to HTTP responses.
 - `backend/app/api/schemas.py` validates request data and serializes account responses with Pydantic.
+- `backend/app/services/csv_inspection.py` validates UTF-8 CSV structure, limits headers to 2,000 columns and fields to 131,072 Unicode characters, and reports row/column counts, inferred types, a five-row preview, blank-cell counts, and duplicate-row counts. It uses the Python standard library and a disposable SQLite duplicate index; a lock serializes CSV parsing while the process-global field-size limit is changed and restored. The temporary index may hold transient row content on disk, is closed after inspection, and does not import rows into application storage.
 - `backend/app/database/session.py` centralizes the SQLite URL, SQLAlchemy engine and request-scoped session dependency, initialization, and connectivity check.
 - `backend/app/database/base.py` declares the SQLAlchemy declarative base.
 - `backend/app/database/models.py` defines the `Account` table and database constraints.
 - `backend/tests/test_accounts_api.py` verifies the CRUD routes, validation, conflicts, empty results, and health response using a temporary database.
+- `backend/tests/test_datasets_api.py` verifies CSV upload validation and reports using temporary files and an isolated database.
 - `backend/tests/test_database.py` verifies database initialization, connectivity, persistence, and integrity constraints using temporary database files.
 - `backend/requirements.txt` declares FastAPI, Uvicorn, and SQLAlchemy.
 - `backend/requirements-dev.txt` adds HTTPX2 for FastAPI's test client.
+- `python-multipart` in `backend/requirements.txt` enables FastAPI multipart file parsing.
 
 ## Planned boundaries
 
 The following folders are currently empty and reserved for task-driven additions:
 
 - `frontend/src/components/`, `pages/`, `services/`, and `assets/`.
-- `backend/app/services/` and `ml/`.
+- `backend/app/ml/`.
 - `docs/` for project documentation.
 
 Planned system capabilities include real authentication, account data ingestion, validated model inference and explanations, and user-facing account prioritization. SQLite persistence currently has no migration framework; there is no auth service, dataset, or model. Add components only when their implementation is in scope.

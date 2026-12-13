@@ -44,3 +44,14 @@ class AccountRead(BaseModel):
     country_region: str | None
     created_at: datetime
     updated_at: datetime
+
+
+class CsvUploadReport(BaseModel):
+    original_filename: str
+    rows: int
+    columns: int
+    column_names: list[str]
+    column_types: dict[str, str]
+    preview: list[dict[str, str | None]]
+    missing_values: dict[str, int]
+    duplicate_rows: int
