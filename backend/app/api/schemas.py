@@ -141,3 +141,58 @@ class FeatureEngineeringResponse(BaseModel):
     invalid_values: dict[str, int]
     aggregate_statistics: dict[str, dict[str, Any]]
     preview: list[FeaturePreviewRecord]
+
+
+class DatasetAnalyticsRecordCounts(BaseModel):
+    original_rows: int
+    retained_rows: int
+    duplicate_rows_removed: int
+
+
+class DatasetAnalyticsQuality(BaseModel):
+    missing_values: dict[str, int]
+    invalid_values: dict[str, int]
+
+
+class DatasetAnalyticsNumericStats(BaseModel):
+    valid_count: int
+    minimum: int | str | None
+    maximum: int | str | None
+    missing_count: int
+    invalid_count: int
+
+
+class DatasetAnalyticsWebsiteStats(BaseModel):
+    present_count: int
+    missing_count: int
+    invalid_count: int
+
+
+class DatasetAnalyticsCompleteness(BaseModel):
+    average: float | None
+    complete_records: int
+    fields_available: int
+
+
+class DatasetAnalyticsCategory(BaseModel):
+    value: str
+    count: int
+
+
+class DatasetAnalyticsDistribution(BaseModel):
+    items: list[DatasetAnalyticsCategory]
+    distinct_values: int
+    omitted_distinct_values: int
+
+
+class DatasetAnalyticsResponse(BaseModel):
+    dataset_id: int
+    record_counts: DatasetAnalyticsRecordCounts
+    available_fields: list[str]
+    data_quality: DatasetAnalyticsQuality
+    employee_count: DatasetAnalyticsNumericStats | None
+    annual_revenue: DatasetAnalyticsNumericStats | None
+    website: DatasetAnalyticsWebsiteStats | None
+    profile_completeness: DatasetAnalyticsCompleteness | None
+    industry_distribution: DatasetAnalyticsDistribution | None
+    country_region_distribution: DatasetAnalyticsDistribution | None

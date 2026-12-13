@@ -1,5 +1,6 @@
 import json
 import re
+from collections import Counter
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
@@ -78,8 +79,13 @@ def _annual_revenue(value: Any) -> tuple[str | None, Decimal | None, str]:
     return source, amount, "valid"
 
 
-def generate_dataset_features(db: Session, dataset_id: int) -> dict[str, Any]:
-    """Calculate deterministic features from a dataset in bounded database batches."""
+def generate_dataset_features(
+    db: Session,
+    dataset_id: int,
+    *,
+    distribution_limit: int | None = None,
+) -> dict[str, Any]:
+    """Calculate deterministic features, optionally adding bounded analytics distributions."""
     dataset = db.get(Dataset, dataset_id)
     if dataset is None:
         raise FeatureDatasetNotFound(dataset_id)
@@ -114,6 +120,8 @@ def generate_dataset_features(db: Session, dataset_id: int) -> dict[str, Any]:
     }
     missing_values = {field: 0 for field in available_fields}
     invalid_values = {field: 0 for field in available_fields}
+    industry_counts: Counter[str] = Counter()
+    country_region_counts: Counter[str] = Counter()
     employee_count_valid_count = 0
     employee_count_min: int | None = None
     employee_count_max: int | None = None
@@ -149,6 +157,15 @@ def generate_dataset_features(db: Session, dataset_id: int) -> dict[str, Any]:
             if not isinstance(row, dict):
                 raise MalformedFeatureDatasetData
             total_records += 1
+            if distribution_limit is not None:
+                for field, counts in (
+                    ("industry", industry_counts),
+                    ("country_region", country_region_counts),
+                ):
+                    if field in available:
+                        normalized, state = _normalized_text(row.get(field))
+                        if state == "valid":
+                            counts[normalized] += 1
             quality: dict[str, str] = {}
             features: dict[str, Any] = {}
             valid_fields = 0
@@ -237,6 +254,9 @@ def generate_dataset_features(db: Session, dataset_id: int) -> dict[str, Any]:
                     "quality": quality,
                 })
 
+    if total_records != dataset.cleaned_rows:
+        raise MalformedFeatureDatasetData
+
     statistics: dict[str, dict[str, Any]] = {}
     if feature_availability["employee_count"]:
         statistics["employee_count"] = {
@@ -262,7 +282,7 @@ def generate_dataset_features(db: Session, dataset_id: int) -> dict[str, Any]:
             "fields_available": len(available),
         }
 
-    return {
+    report = {
         "dataset_id": dataset_id,
         "available_canonical_fields": available_fields,
         "feature_availability": feature_availability,
@@ -274,3 +294,67 @@ def generate_dataset_features(db: Session, dataset_id: int) -> dict[str, Any]:
         "aggregate_statistics": statistics,
         "preview": preview,
     }
+    if distribution_limit is not None:
+        def distribution(field: str, counts: Counter[str]) -> dict[str, Any] | None:
+            if field not in available:
+                return None
+            ordered = sorted(counts.items(), key=lambda item: (-item[1], item[0]))
+            return {
+                "items": [
+                    {"value": value, "count": count}
+                    for value, count in ordered[:distribution_limit]
+                ],
+                "distinct_values": len(ordered),
+                "omitted_distinct_values": max(0, len(ordered) - distribution_limit),
+            }
+
+        employee = report["aggregate_statistics"].get("employee_count")
+        revenue = report["aggregate_statistics"].get("annual_revenue")
+        website = report["aggregate_statistics"].get("website_present")
+        completeness = report["aggregate_statistics"].get("profile_completeness")
+        report["analytics"] = {
+            "record_counts": {
+                "original_rows": dataset.original_rows,
+                "retained_rows": total_records,
+                "duplicate_rows_removed": dataset.duplicate_rows_removed,
+            },
+            "available_fields": available_fields,
+            "data_quality": {
+                "missing_values": missing_values,
+                "invalid_values": invalid_values,
+            },
+            "employee_count": (
+                {
+                    **employee,
+                    "missing_count": missing_values["employee_count"],
+                    "invalid_count": invalid_values["employee_count"],
+                }
+                if employee is not None else None
+            ),
+            "annual_revenue": (
+                {
+                    **revenue,
+                    "missing_count": missing_values["annual_revenue"],
+                    "invalid_count": invalid_values["annual_revenue"],
+                }
+                if revenue is not None else None
+            ),
+            "website": (
+                {
+                    "present_count": website["present_count"],
+                    "missing_count": missing_values["website"],
+                    "invalid_count": invalid_values["website"],
+                }
+                if website is not None else None
+            ),
+            "profile_completeness": completeness,
+            "industry_distribution": distribution("industry", industry_counts),
+            "country_region_distribution": distribution("country_region", country_region_counts),
+        }
+    return report
+
+
+def generate_dataset_analytics(db: Session, dataset_id: int, limit: int = 10) -> dict[str, Any]:
+    """Calculate dataset-scoped descriptive analytics in the same bounded record scan."""
+    report = generate_dataset_features(db, dataset_id, distribution_limit=limit)
+    return report["analytics"] | {"dataset_id": report["dataset_id"]}

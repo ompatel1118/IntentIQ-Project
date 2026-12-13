@@ -10,6 +10,7 @@ from app.api.schemas import (
     CsvCleanReport,
     CsvUploadReport,
     DatasetImportResponse,
+    DatasetAnalyticsResponse,
     DatasetListItem,
     DatasetListResponse,
     DatasetRecordsResponse,
@@ -34,6 +35,7 @@ from app.services.dataset_storage import (
 from app.services.feature_engineering import (
     FeatureDatasetNotFound,
     MalformedFeatureDatasetData,
+    generate_dataset_analytics,
     generate_dataset_features,
 )
 
@@ -193,6 +195,33 @@ def get_dataset_features(dataset_id: int, db: Session = Depends(get_db)) -> Feat
         raise HTTPException(
             500,
             detail={"code": "dataset_storage_error", "message": "Feature data could not be retrieved."},
+        ) from error
+
+
+@router.get("/{dataset_id}/analytics", response_model=DatasetAnalyticsResponse)
+def get_dataset_analytics(
+    dataset_id: int,
+    limit: int = Query(default=10, ge=1, le=25),
+    db: Session = Depends(get_db),
+) -> DatasetAnalyticsResponse:
+    try:
+        return DatasetAnalyticsResponse.model_validate(
+            generate_dataset_analytics(db, dataset_id, limit)
+        )
+    except FeatureDatasetNotFound as error:
+        raise HTTPException(
+            404,
+            detail={"code": "dataset_not_found", "message": "Dataset not found."},
+        ) from error
+    except MalformedFeatureDatasetData as error:
+        raise HTTPException(
+            500,
+            detail={"code": "dataset_data_error", "message": "Stored dataset data could not be processed."},
+        ) from error
+    except SQLAlchemyError as error:
+        raise HTTPException(
+            500,
+            detail={"code": "dataset_storage_error", "message": "Dataset analytics could not be retrieved."},
         ) from error
 
 

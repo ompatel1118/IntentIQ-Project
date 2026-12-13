@@ -17,7 +17,7 @@ B2B teams may have many potential accounts but limited time to research and prio
 
 ## Current features and planned modules
 
-**Implemented:** a React login and registration interface with client-side validation and mode switching, a FastAPI health endpoint, SQLite persistence, Account CRUD endpoints, CSV inspection and preview-only cleaning endpoints, persistent cleaned dataset import and management endpoints, and on-demand dataset-specific feature summaries/previews. The auth forms are presentation only; no credentials are sent, saved, or authenticated.
+**Implemented:** a React login and registration interface with client-side validation and mode switching, a FastAPI health endpoint, SQLite persistence, Account CRUD endpoints, CSV inspection and preview-only cleaning endpoints, persistent cleaned dataset import and management endpoints, and on-demand dataset feature summaries and descriptive analytics. The auth forms are presentation only; no credentials are sent, saved, or authenticated.
 
 **Planned:** CSV-to-Account import, prioritization and explainability, model training and inference, dashboard visualizations, authentication, and production deployment. These features are not available yet.
 
@@ -115,6 +115,7 @@ The backend initializes the SQLite schema on application startup. From `backend/
 | `GET` | `/datasets/{dataset_id}` | `200` | Returns metadata and cleaning summary, never all records. |
 | `GET` | `/datasets/{dataset_id}/records` | `200` | Returns cleaned records in source order; `limit` defaults to 25 (maximum 100), `offset` defaults to 0. |
 | `GET` | `/datasets/{dataset_id}/features` | `200` | Calculates dataset-specific features on demand and returns aggregate quality/statistics plus at most five feature rows. Missing datasets return `404`. |
+| `GET` | `/datasets/{dataset_id}/analytics` | `200` | Returns descriptive dataset-level counts, quality, numeric summaries, and limited industry/country-region distributions. Missing datasets return `404`. |
 | `DELETE` | `/datasets/{dataset_id}` | `204` | Deletes dataset metadata and records transactionally. |
 
 Account create and update requests accept `company_name` (required), `industry`, `website`, `employee_count`, `annual_revenue`, and `country_region`. Optional fields may be null or omitted. PUT is a full replacement: omitted optional fields are reset to null. Blank company names, negative numeric values, malformed IDs, and non-positive IDs return `422`; a positive ID with no matching account returns `404`. Duplicate non-null websites return `409` with `{"detail":{"code":"account_conflict","message":"An account with this website/domain already exists."}}`. Missing records return a `detail` object with code `account_not_found`. Responses include the stored fields, integer ID, and creation/update timestamps. The list endpoint currently returns every account without pagination. Descriptive feature engineering and aggregate feature-quality statistics are available through `GET /datasets/{dataset_id}/features`; purchase-intent prediction and model-training APIs are not implemented yet.
@@ -197,6 +198,42 @@ Dataset persistence stores uploaded business data, including unknown fields and 
 Available features are the valid integer `employee_count`, precision-preserving decimal-string `annual_revenue`, case/whitespace-normalized `industry` and combined `country_region`, `website_present` (presence only; URL/domain validity is not checked), and `profile_completeness`. Completeness is the ratio of populated valid values across canonical fields present in that dataset schema. Missing and invalid counts are reported separately; an empty required `company_name` is counted as both missing and invalid under the existing cleaner's required-field rule. Invalid numeric values do not become zero or count as complete. `NA` remains a value as in Task 08. No employee or revenue bands are created. Revenue currency is unknown, and `country_region` is not split into geographic facts.
 
 These are descriptive data features, not purchase-intent scores or predictions. No model is trained, no category vocabulary is fitted, and no source row is changed. Future model preparation must keep missing and invalid values distinct and fit any learned encoders or scalers only on training data.
+
+### Dataset analytics
+
+`GET /datasets/{dataset_id}/analytics` returns descriptive summaries for one persisted dataset. It reports original rows, retained cleaned records, and exact duplicate rows removed; missing and invalid counts for available canonical fields; employee-count count/minimum/maximum; decimal-string revenue count/minimum/maximum; website presence and quality counts; profile completeness; and industry and combined country/region distributions when those fields exist. It does not calculate a unique-company count because company names are not reliable identifiers.
+
+The optional `limit` query parameter controls each category distribution independently. It defaults to 10 and accepts 1–25. Categories sort by descending record count, then normalized value ascending; each distribution includes `distinct_values` and `omitted_distinct_values`. Unavailable field analytics are `null`; an available field with no populated values has zero counts and empty distributions or null numeric extrema/averages as applicable. The endpoint processes one dataset in ordered batches and does not modify stored rows or metadata. Revenue currency is unknown, country and region remain combined, and distributions are descriptive text groupings rather than taxonomy or geography normalization. No purchase-intent predictions or model training are provided.
+
+Example request:
+
+```powershell
+Invoke-RestMethod "http://127.0.0.1:8000/datasets/12/analytics?limit=5"
+```
+
+Response shape (illustrative values):
+
+```json
+{
+  "dataset_id": 12,
+  "record_counts": {"original_rows": 3, "retained_rows": 2, "duplicate_rows_removed": 1},
+  "available_fields": ["company_name", "industry", "employee_count"],
+  "data_quality": {
+    "missing_values": {"company_name": 0, "industry": 0, "employee_count": 0},
+    "invalid_values": {"company_name": 0, "industry": 0, "employee_count": 1}
+  },
+  "employee_count": {"valid_count": 1, "minimum": 20, "maximum": 20, "missing_count": 0, "invalid_count": 1},
+  "annual_revenue": null,
+  "website": null,
+  "profile_completeness": {"average": 0.833333, "complete_records": 1, "fields_available": 3},
+  "industry_distribution": {
+    "items": [{"value": "technology", "count": 2}],
+    "distinct_values": 1,
+    "omitted_distinct_values": 0
+  },
+  "country_region_distribution": null
+}
+```
 
 ### Example: create and retrieve an account
 

@@ -17,6 +17,7 @@ from app.services.feature_engineering import (
     MAX_EMPLOYEE_COUNT,
     FeatureDatasetNotFound,
     MalformedFeatureDatasetData,
+    generate_dataset_analytics,
     generate_dataset_features,
 )
 import app.api.datasets as datasets_api
@@ -91,6 +92,10 @@ class FeatureEngineeringTests(unittest.TestCase):
     def calculate(self, dataset_id):
         with self.session_factory() as session:
             return generate_dataset_features(session, dataset_id)
+
+    def calculate_analytics(self, dataset_id, limit=10):
+        with self.session_factory() as session:
+            return generate_dataset_analytics(session, dataset_id, limit)
 
     def test_employee_count_boundaries_missing_and_invalid_values(self):
         dataset_id = self.create_dataset(
@@ -443,6 +448,286 @@ class FeatureEngineeringTests(unittest.TestCase):
         self.assertEqual(body["invalid_values"]["employee_count"], 1)
         self.assertEqual(body["feature_types"]["annual_revenue"], "decimal_string")
         self.assertEqual(len(body["preview"]), 2)
+        self.assertNotIn("industry_distribution", body)
+
+    def test_analytics_calculations_distributions_quality_and_duplicate_names(self):
+        dataset_id = self.create_dataset(
+            ["company_name", "industry", "country_region", "employee_count", "annual_revenue", "website"],
+            [
+                {"company_name": "Same Co", "industry": "Technology", "country_region": "US West", "employee_count": 0, "annual_revenue": "1234567890.123456789", "website": "not-a-url"},
+                {"company_name": "Same Co", "industry": " technology ", "country_region": " us   west ", "employee_count": "bad", "annual_revenue": "NaN", "website": None},
+                {"company_name": "Other", "industry": "Sales", "country_region": "East", "employee_count": -1, "annual_revenue": "0.0000000000001", "website": 12},
+                {"company_name": "Third", "industry": "Finance", "country_region": "Central", "employee_count": None, "annual_revenue": "-1", "website": " "},
+            ],
+        )
+
+        response = self.client.get(f"/datasets/{dataset_id}/analytics?limit=2")
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertNotIn("unique_companies", body)
+        self.assertEqual(body["record_counts"], {
+            "original_rows": 4,
+            "retained_rows": 4,
+            "duplicate_rows_removed": 0,
+        })
+        self.assertEqual(body["industry_distribution"], {
+            "items": [{"value": "technology", "count": 2}, {"value": "finance", "count": 1}],
+            "distinct_values": 3,
+            "omitted_distinct_values": 1,
+        })
+        self.assertEqual(body["country_region_distribution"]["items"], [
+            {"value": "us west", "count": 2},
+            {"value": "central", "count": 1},
+        ])
+        self.assertEqual(body["employee_count"], {
+            "valid_count": 1,
+            "minimum": 0,
+            "maximum": 0,
+            "missing_count": 1,
+            "invalid_count": 2,
+        })
+        self.assertEqual(body["annual_revenue"], {
+            "valid_count": 2,
+            "minimum": "0.0000000000001",
+            "maximum": "1234567890.123456789",
+            "missing_count": 1,
+            "invalid_count": 1,
+        })
+        self.assertEqual(body["website"], {
+            "present_count": 1,
+            "missing_count": 2,
+            "invalid_count": 1,
+        })
+        self.assertEqual(body["profile_completeness"], {
+            "average": 0.666667,
+            "complete_records": 1,
+            "fields_available": 6,
+        })
+        self.assertEqual(body["data_quality"]["missing_values"]["company_name"], 0)
+        self.assertEqual(body["available_fields"], [
+            "company_name", "industry", "website", "employee_count", "annual_revenue", "country_region",
+        ])
+
+    def test_analytics_retained_record_count_matches_metadata(self):
+        dataset_id = self.create_dataset(
+            ["company_name"],
+            [{"company_name": "One"}, {"company_name": "Two"}],
+        )
+        response = self.client.get(f"/datasets/{dataset_id}/analytics")
+        with self.session_factory() as session:
+            dataset = session.get(Dataset, dataset_id)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["record_counts"]["retained_rows"], dataset.cleaned_rows)
+        self.assertEqual(response.json()["record_counts"]["original_rows"], dataset.original_rows)
+
+    def test_analytics_rejects_retained_record_count_metadata_mismatch(self):
+        dataset_id = self.create_dataset(
+            ["company_name"],
+            [{"company_name": "One"}, {"company_name": "Two"}],
+        )
+        self.set_dataset_field(dataset_id, "cleaned_rows", 1)
+
+        response = self.client.get(f"/datasets/{dataset_id}/analytics")
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json(), {
+            "detail": {
+                "code": "dataset_data_error",
+                "message": "Stored dataset data could not be processed.",
+            }
+        })
+
+    def test_features_reports_retained_record_count_metadata_mismatch(self):
+        dataset_id = self.create_dataset(
+            ["company_name"],
+            [{"company_name": "Persisted record"}],
+        )
+        self.set_dataset_field(dataset_id, "cleaned_rows", 0)
+
+        response = self.client.get(f"/datasets/{dataset_id}/features")
+
+        self.assertEqual(response.status_code, 500)
+        self.assertEqual(response.json(), {
+            "detail": {
+                "code": "dataset_data_error",
+                "message": "Stored dataset data could not be processed.",
+            }
+        })
+
+    def test_analytics_excludes_missing_and_invalid_distribution_values(self):
+        dataset_id = self.create_dataset(
+            ["industry", "country_region"],
+            [
+                {"industry": "Technology", "country_region": "US West"},
+                {"industry": " technology ", "country_region": " us   west "},
+                {"industry": None, "country_region": None},
+                {"industry": ["malformed"], "country_region": 42},
+                {"industry": "Sales", "country_region": "Europe"},
+                {"industry": "Finance", "country_region": "Asia"},
+            ],
+        )
+
+        response = self.client.get(f"/datasets/{dataset_id}/analytics")
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["industry_distribution"], {
+            "items": [
+                {"value": "technology", "count": 2},
+                {"value": "finance", "count": 1},
+                {"value": "sales", "count": 1},
+            ],
+            "distinct_values": 3,
+            "omitted_distinct_values": 0,
+        })
+        self.assertEqual(body["country_region_distribution"], {
+            "items": [
+                {"value": "us west", "count": 2},
+                {"value": "asia", "count": 1},
+                {"value": "europe", "count": 1},
+            ],
+            "distinct_values": 3,
+            "omitted_distinct_values": 0,
+        })
+        self.assertEqual(body["data_quality"]["missing_values"]["industry"], 1)
+        self.assertEqual(body["data_quality"]["invalid_values"]["industry"], 1)
+        self.assertEqual(body["data_quality"]["missing_values"]["country_region"], 1)
+        self.assertEqual(body["data_quality"]["invalid_values"]["country_region"], 1)
+
+    def test_analytics_distribution_default_custom_and_maximum_limits(self):
+        dataset_id = self.create_dataset(
+            ["industry", "country_region"],
+            [{"industry": f"industry-{index:02d}", "country_region": f"region-{index:02d}"} for index in range(26)],
+        )
+        default_response = self.client.get(f"/datasets/{dataset_id}/analytics")
+        custom_response = self.client.get(f"/datasets/{dataset_id}/analytics?limit=1")
+        maximum_response = self.client.get(f"/datasets/{dataset_id}/analytics?limit=25")
+
+        self.assertEqual(len(default_response.json()["industry_distribution"]["items"]), 10)
+        self.assertEqual(default_response.json()["industry_distribution"]["omitted_distinct_values"], 16)
+        self.assertEqual(len(custom_response.json()["industry_distribution"]["items"]), 1)
+        self.assertEqual(custom_response.json()["industry_distribution"]["omitted_distinct_values"], 25)
+        self.assertEqual(len(maximum_response.json()["industry_distribution"]["items"]), 25)
+        self.assertEqual(maximum_response.json()["industry_distribution"]["omitted_distinct_values"], 1)
+        self.assertEqual(self.client.get(f"/datasets/{dataset_id}/analytics?limit=0").status_code, 422)
+        self.assertEqual(self.client.get(f"/datasets/{dataset_id}/analytics?limit=26").status_code, 422)
+
+    def test_analytics_unavailable_fields_and_empty_distributions(self):
+        dataset_id = self.create_dataset(
+            ["industry", "employee_count", "annual_revenue", "country_region"],
+            [{"industry": None, "employee_count": None, "annual_revenue": None, "country_region": None}],
+        )
+        body = self.client.get(f"/datasets/{dataset_id}/analytics").json()
+
+        self.assertIsNone(body["website"])
+        self.assertEqual(body["industry_distribution"], {
+            "items": [], "distinct_values": 0, "omitted_distinct_values": 0,
+        })
+        self.assertEqual(body["country_region_distribution"]["items"], [])
+        self.assertEqual(body["employee_count"]["valid_count"], 0)
+        self.assertIsNone(body["employee_count"]["minimum"])
+        self.assertEqual(body["annual_revenue"]["valid_count"], 0)
+        self.assertIsNone(body["annual_revenue"]["maximum"])
+
+        empty_dataset_id = self.create_dataset(
+            ["industry", "country_region", "employee_count", "annual_revenue"], []
+        )
+        empty = self.client.get(f"/datasets/{empty_dataset_id}/analytics").json()
+        self.assertEqual(empty["record_counts"]["retained_rows"], 0)
+        self.assertIsNone(empty["profile_completeness"]["average"])
+        self.assertEqual(empty["industry_distribution"]["items"], [])
+
+        unavailable_id = self.create_dataset(["custom_signal"], [{"custom_signal": "x"}])
+        unavailable = self.client.get(f"/datasets/{unavailable_id}/analytics").json()
+        self.assertIsNone(unavailable["industry_distribution"])
+        self.assertIsNone(unavailable["country_region_distribution"])
+        self.assertIsNone(unavailable["employee_count"])
+        self.assertIsNone(unavailable["annual_revenue"])
+        self.assertIsNone(unavailable["website"])
+        self.assertIsNone(unavailable["profile_completeness"])
+
+    def test_analytics_errors_and_dataset_isolation(self):
+        first_id = self.create_dataset(["industry"], [{"industry": "alpha"}])
+        second_id = self.create_dataset(["industry"], [{"industry": "beta"}])
+        first_before = self.read_dataset_snapshot(first_id)
+        first = self.client.get(f"/datasets/{first_id}/analytics")
+        second = self.client.get(f"/datasets/{second_id}/analytics")
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first.json()["industry_distribution"]["items"], [{"value": "alpha", "count": 1}])
+        self.assertEqual(second.json()["industry_distribution"]["items"], [{"value": "beta", "count": 1}])
+        self.assertEqual(self.read_dataset_snapshot(first_id), first_before)
+
+        unknown = self.client.get("/datasets/999999/analytics")
+        self.assertEqual(unknown.status_code, 404)
+        self.assertEqual(unknown.json()["detail"]["code"], "dataset_not_found")
+        malformed_id = self.create_dataset(["industry"], [{"industry": "alpha"}])
+        self.set_dataset_field(malformed_id, "column_mapping_json", "[")
+        malformed = self.client.get(f"/datasets/{malformed_id}/analytics")
+        self.assertEqual(malformed.status_code, 500)
+        self.assertEqual(malformed.json()["detail"]["code"], "dataset_data_error")
+        self.assertNotIn("column_mapping_json", malformed.text)
+
+        record_id = self.create_dataset(["industry"], [{"industry": "alpha"}])
+        self.set_record_field(record_id, "cleaned_data_json", "not-json")
+        malformed_record = self.client.get(f"/datasets/{record_id}/analytics")
+        self.assertEqual(malformed_record.status_code, 500)
+        self.assertEqual(malformed_record.json()["detail"]["code"], "dataset_data_error")
+        self.assertNotIn("not-json", malformed_record.text)
+        with patch.object(datasets_api, "generate_dataset_analytics", side_effect=SQLAlchemyError("private db detail")):
+            db_error = self.client.get(f"/datasets/{first_id}/analytics")
+        self.assertEqual(db_error.status_code, 500)
+        self.assertEqual(db_error.json()["detail"]["code"], "dataset_storage_error")
+        self.assertNotIn("private db detail", db_error.text)
+
+    def test_analytics_processes_over_500_records_in_ordered_bounded_batches(self):
+        record_count = 1_001
+        dataset_id = self.create_dataset(
+            ["employee_count"],
+            [{"employee_count": index} for index in range(record_count)],
+        )
+        queries = []
+
+        def capture_query(connection, cursor, statement, parameters, context, executemany):
+            if "FROM dataset_records" in statement and "cleaned_data_json" in statement:
+                queries.append((statement, parameters))
+
+        event.listen(self.engine, "before_cursor_execute", capture_query)
+        try:
+            response = self.client.get(f"/datasets/{dataset_id}/analytics")
+        finally:
+            event.remove(self.engine, "before_cursor_execute", capture_query)
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["record_counts"]["retained_rows"], record_count)
+        self.assertEqual(body["employee_count"], {
+            "valid_count": record_count,
+            "minimum": 0,
+            "maximum": record_count - 1,
+            "missing_count": 0,
+            "invalid_count": 0,
+        })
+        self.assertEqual(FEATURE_BATCH_SIZE, 500)
+        self.assertEqual(len(queries), 4)
+        self.assertEqual([parameters[1] for _, parameters in queries], [0, 500, 1000, 1001])
+        for statement, parameters in queries:
+            self.assertIn("LIMIT", statement.upper())
+            self.assertIn("ORDER BY dataset_records.source_row_number", statement)
+            self.assertEqual(parameters[-2], 500)
+
+    def read_dataset_snapshot(self, dataset_id):
+        with self.session_factory() as session:
+            dataset = session.get(Dataset, dataset_id)
+            records = session.query(DatasetRecord).filter_by(dataset_id=dataset_id).order_by(DatasetRecord.source_row_number).all()
+            return (
+                dataset.column_mapping_json,
+                dataset.original_rows,
+                dataset.cleaned_rows,
+                dataset.duplicate_rows_removed,
+                [(record.source_row_number, record.cleaned_data_json) for record in records],
+            )
 
 
 if __name__ == "__main__":
