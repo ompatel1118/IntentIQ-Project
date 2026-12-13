@@ -8,7 +8,7 @@ IntentIQ is a B2B account intelligence platform intended to analyze company data
 
 - Frontend: React, Vite, Tailwind CSS, Recharts, Framer Motion.
 - Backend: Python, FastAPI, Uvicorn.
-- Database: SQLite.
+- Database: SQLite through SQLAlchemy.
 - Data science: Pandas, NumPy, scikit-learn, Joblib.
 - Three.js is optional only when a meaningful 3D visualization is justified.
 
@@ -18,7 +18,7 @@ Use only what the task needs. Do not add dependencies without a clear feature re
 
 - `frontend/` owns rendering, interaction, and calls to backend services. It must not fabricate account analytics or predictions.
 - `backend/` owns API behavior, validation, business services, and coordination with data and model layers.
-- `backend/app/database/` owns persistence boundaries; `backend/app/ml/` owns model-related code; services coordinate domain logic; API modules expose HTTP behavior.
+- `backend/app/database/` owns SQLite configuration, sessions, schema, and persistence boundaries through SQLAlchemy; `backend/app/ml/` owns model-related code; services coordinate domain logic; API modules expose HTTP behavior.
 - Keep secrets and private datasets out of source control. Never place credentials in frontend code.
 - Do not introduce database or model functionality until a task requires it.
 

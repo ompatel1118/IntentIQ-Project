@@ -1,7 +1,19 @@
+from contextlib import asynccontextmanager
+from typing import AsyncIterator
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-app = FastAPI(title="IntentIQ API")
+from app.database.session import check_database_connection, initialize_database
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    initialize_database()
+    yield
+
+
+app = FastAPI(title="IntentIQ API", lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,
@@ -14,4 +26,9 @@ app.add_middleware(
 
 @app.get("/health")
 def health_check():
-    return {"status": "ok", "service": "IntentIQ API"}
+    database_status = "connected" if check_database_connection() else "unavailable"
+    return {
+        "status": "ok",
+        "service": "IntentIQ API",
+        "database": {"status": database_status},
+    }
