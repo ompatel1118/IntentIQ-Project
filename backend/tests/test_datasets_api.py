@@ -2,20 +2,24 @@ import tempfile
 import unittest
 import asyncio
 import csv
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 from fastapi import HTTPException
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker
+from sqlalchemy import create_engine, delete, func, select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session, sessionmaker
 
+from app.database.models import Account, Dataset, DatasetRecord
 from app.database.session import check_database_connection, get_db, initialize_database
 from app.api.datasets import READ_CHUNK_BYTES, upload_dataset
 from app.main import DatasetRequestSizeLimit, MAX_UPLOAD_REQUEST_BYTES, app
 from app.services.csv_inspection import MAX_COLUMNS, MAX_FIELD_CHARS, MAX_UPLOAD_BYTES
 from app.services.data_cleaning import MAX_EMPLOYEE_COUNT, clean_csv, normalize_column_name
+import app.services.dataset_storage as dataset_storage
 
 
 class DatasetUploadApiTests(unittest.TestCase):
@@ -58,10 +62,23 @@ class DatasetUploadApiTests(unittest.TestCase):
         cls.engine.dispose()
         cls.temp_dir.cleanup()
 
+    def setUp(self):
+        with self.session_factory() as session:
+            session.execute(delete(DatasetRecord))
+            session.execute(delete(Dataset))
+            session.execute(delete(Account))
+            session.commit()
+
     def upload(self, content, filename="accounts.csv", content_type="text/csv"):
         return self.client.post(
             "/datasets/upload",
             files={"file": (filename, content, content_type)},
+        )
+
+    def import_dataset(self, content, filename="accounts.csv"):
+        return self.client.post(
+            "/datasets",
+            files={"file": (filename, content, "text/csv")},
         )
 
     def assert_upload_error(self, response, status_code, error_code):
@@ -333,6 +350,242 @@ class DatasetUploadApiTests(unittest.TestCase):
         )
         self.assert_upload_error(response, 413, "file_too_large")
 
+    def test_dataset_import_persists_cleaned_rows_and_summary(self):
+        response = self.import_dataset(
+            b"Company Name,Employee Count,Annual Revenue,Extra Field\nAcme,12,123.4500,kept\nAcme,12,123.4500,kept\nBeta,nope,NaN,unknown\n",
+            r"C:\\private\\accounts.csv",
+        )
+        self.assertEqual(response.status_code, 201, response.text)
+        saved = response.json()
+        self.assertEqual(saved["original_filename"], "accounts.csv")
+        self.assertEqual(saved["original_rows"], 3)
+        self.assertEqual(saved["cleaned_rows"], 2)
+        self.assertEqual(saved["duplicate_rows_removed"], 1)
+        self.assertEqual(saved["status"], "completed_with_errors")
+        self.assertEqual(len(saved["preview"]), 2)
+        self.assertEqual(saved["preview"][0]["annual_revenue"], "123.4500")
+        self.assertEqual(saved["preview"][1]["employee_count"], "nope")
+        records = self.client.get(f"/datasets/{saved['id']}/records").json()["records"]
+        self.assertEqual([row["source_row_number"] for row in records], [1, 3])
+        self.assertEqual(records[1]["data"]["extra_field"], "unknown")
+        self.assertEqual(records[1]["data"]["annual_revenue"], None)
+
+    def test_import_preview_is_limited_to_five_records(self):
+        content = ("company_name\n" + "\n".join(f"Company {index}" for index in range(8)) + "\n").encode()
+        response = self.import_dataset(content)
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(response.json()["cleaned_rows"], 8)
+        self.assertEqual(len(response.json()["preview"]), 5)
+
+    def test_dataset_import_reuses_csv_validation_rules(self):
+        cases = (
+            ("input.txt", b"company_name\nAcme\n", 415, "unsupported_file_type"),
+            ("input.csv", b"", 400, "empty_file"),
+            ("input.csv", b'company_name\n"Acme\n', 400, "malformed_csv"),
+            ("input.csv", b"company_name\n\xff\n", 400, "invalid_encoding"),
+            ("input.csv", b"company_name\nAcme,Other\n", 400, "malformed_csv"),
+        )
+        for filename, content, code, error_code in cases:
+            with self.subTest(filename=filename, error=error_code):
+                self.assert_upload_error(self.import_dataset(content, filename), code, error_code)
+
+        duplicate_columns = self.import_dataset(b"Company Name,company-name\nA,B\n")
+        self.assert_upload_error(duplicate_columns, 422, "normalized_column_collision")
+        oversized_field = self.import_dataset(
+            ("company_name,notes\nAcme," + "x" * (MAX_FIELD_CHARS + 1) + "\n").encode()
+        )
+        self.assert_upload_error(oversized_field, 400, "field_too_large")
+        too_many_columns = self.import_dataset((",".join(f"c{i}" for i in range(MAX_COLUMNS + 1)) + "\n" + ",".join("x" for _ in range(MAX_COLUMNS + 1)) + "\n").encode())
+        self.assert_upload_error(too_many_columns, 422, "too_many_columns")
+
+    def test_import_closes_upload_file_on_success_and_validation_failure(self):
+        class TrackedUpload:
+            filename = "accounts.csv"
+
+            def __init__(self, content):
+                self.content = content
+                self.closed = False
+
+            async def read(self, size):
+                chunk, self.content = self.content[:size], self.content[size:]
+                return chunk
+
+            async def close(self):
+                self.closed = True
+
+        from app.api.datasets import import_dataset
+
+        with self.session_factory() as session:
+            valid = TrackedUpload(b"company_name\nAcme\n")
+            result = asyncio.run(import_dataset(valid, session))
+            self.assertEqual(result["cleaned_rows"], 1)
+            self.assertTrue(valid.closed)
+
+        with self.session_factory() as session:
+            invalid = TrackedUpload(b'company_name\n"unterminated\n')
+            with self.assertRaises(HTTPException):
+                asyncio.run(import_dataset(invalid, session))
+            self.assertTrue(invalid.closed)
+
+    def test_dataset_list_detail_records_pagination_and_delete(self):
+        first = self.import_dataset(b"company_name,notes\nAlpha,x\nBeta,y\n").json()
+        second = self.import_dataset(b"company_name\nGamma\n").json()
+        listing = self.client.get("/datasets?limit=1&offset=0")
+        self.assertEqual(listing.status_code, 200)
+        self.assertEqual(listing.json()["total"], 2)
+        self.assertEqual(listing.json()["items"][0]["id"], second["id"])
+        detail = self.client.get(f"/datasets/{first['id']}")
+        self.assertEqual(detail.status_code, 200)
+        self.assertEqual(detail.json()["original_rows"], 2)
+        page = self.client.get(f"/datasets/{first['id']}/records?limit=1&offset=1").json()
+        self.assertEqual(page["records"][0]["data"]["company_name"], "Beta")
+        self.assertEqual(page["records"][0]["source_row_number"], 2)
+        self.assertEqual(self.client.get(f"/datasets/{first['id']}/records?limit=101").status_code, 422)
+        self.assertEqual(self.client.get("/datasets?limit=101").status_code, 422)
+        deleted = self.client.delete(f"/datasets/{first['id']}")
+        self.assertEqual(deleted.status_code, 204)
+        self.assertEqual(self.client.get(f"/datasets/{first['id']}").status_code, 404)
+        with self.session_factory() as session:
+            self.assertEqual(session.scalar(select(func.count()).select_from(DatasetRecord).where(DatasetRecord.dataset_id == first["id"])), 0)
+
+    def test_missing_dataset_record_and_delete_return_404(self):
+        self.assertEqual(self.client.get("/datasets/99999").status_code, 404)
+        self.assertEqual(self.client.get("/datasets/99999/records").status_code, 404)
+        self.assertEqual(self.client.delete("/datasets/99999").status_code, 404)
+
+    def test_import_row_and_dataset_limits_are_enforced_without_truncation(self):
+        from app.services.data_cleaning import MAX_IMPORT_ROWS
+
+        self.assertEqual(MAX_IMPORT_ROWS, 50_000)
+        with patch.object(dataset_storage, "MAX_IMPORT_ROWS", 2):
+            too_many_rows = self.import_dataset(b"company_name\nAcme\nBeta\nGamma\n")
+        self.assert_upload_error(too_many_rows, 413, "dataset_row_limit_exceeded")
+        with self.session_factory() as session:
+            self.assertEqual(session.scalar(select(func.count()).select_from(Dataset)), 0)
+
+        self.assertEqual(dataset_storage.MAX_STORED_DATASETS, 20)
+        with patch.object(dataset_storage, "MAX_STORED_DATASETS", 2):
+            self.assertEqual(self.import_dataset(b"company_name\nOne\n").status_code, 201)
+            self.assertEqual(self.import_dataset(b"company_name\nTwo\n").status_code, 201)
+            blocked = self.import_dataset(b"company_name\nThree\n")
+        self.assert_upload_error(blocked, 409, "dataset_limit_reached")
+        with self.session_factory() as session:
+            self.assertEqual(session.scalar(select(func.count()).select_from(Dataset)), 2)
+
+    def test_concurrent_imports_cannot_exceed_dataset_limit(self):
+        from app.services.dataset_storage import DatasetLimitError, persist_cleaned_dataset
+
+        with tempfile.TemporaryDirectory() as temp_dir:
+            database_path = Path(temp_dir) / "concurrent-imports.db"
+            engine = create_engine(
+                f"sqlite:///{database_path.as_posix()}",
+                connect_args={"check_same_thread": False, "timeout": 30},
+            )
+            initialize_database(engine)
+            ordinary_sessions = sessionmaker(bind=engine)
+            for index in range(19):
+                with ordinary_sessions() as session:
+                    persist_cleaned_dataset(session, f"company_name\nSeed {index}\n".encode(), "seed.csv")
+
+            dataset_lock_acquired = threading.Event()
+            competing_begin_attempted = threading.Event()
+            start_barrier = threading.Barrier(2)
+
+            class CoordinatedSession(Session):
+                def __init__(self, *args, importer_role, **kwargs):
+                    self.importer_role = importer_role
+                    super().__init__(*args, **kwargs)
+
+                def execute(self, statement, *args, **kwargs):
+                    is_immediate_begin = str(statement).strip().upper() == "BEGIN IMMEDIATE"
+                    if is_immediate_begin and self.importer_role == "winner":
+                        result = super().execute(statement, *args, **kwargs)
+                        dataset_lock_acquired.set()
+                        if not competing_begin_attempted.wait(timeout=15):
+                            raise AssertionError("Concurrent importer did not attempt its write transaction.")
+                        return result
+                    if is_immediate_begin and self.importer_role == "contender":
+                        if not dataset_lock_acquired.wait(timeout=15):
+                            raise AssertionError("First importer did not acquire the SQLite write lock.")
+                        competing_begin_attempted.set()
+                    return super().execute(statement, *args, **kwargs)
+
+            concurrent_sessions = sessionmaker(bind=engine, class_=CoordinatedSession)
+
+            def import_one(role):
+                with concurrent_sessions(importer_role=role) as session:
+                    start_barrier.wait(timeout=15)
+                    try:
+                        result = persist_cleaned_dataset(
+                            session,
+                            f"company_name\n{role.title()} Company\n".encode(),
+                            f"{role}.csv",
+                        )
+                        return "created", result["id"]
+                    except DatasetLimitError as error:
+                        self.assertEqual(error.code, "dataset_limit_reached")
+                        return "limit_reached", None
+
+            try:
+                with ThreadPoolExecutor(max_workers=2) as executor:
+                    futures = [executor.submit(import_one, role) for role in ("winner", "contender")]
+                    outcomes = [future.result(timeout=45) for future in futures]
+
+                self.assertCountEqual([outcome[0] for outcome in outcomes], ["created", "limit_reached"])
+                with ordinary_sessions() as session:
+                    self.assertEqual(session.scalar(select(func.count()).select_from(Dataset)), 20)
+                    self.assertEqual(session.scalar(select(func.count()).select_from(DatasetRecord)), 20)
+                    per_dataset_counts = session.execute(
+                        select(Dataset.id, func.count(DatasetRecord.id))
+                        .outerjoin(DatasetRecord, DatasetRecord.dataset_id == Dataset.id)
+                        .group_by(Dataset.id)
+                    ).all()
+                    self.assertEqual(len(per_dataset_counts), 20)
+                    self.assertTrue(all(record_count == 1 for _, record_count in per_dataset_counts))
+            finally:
+                engine.dispose()
+
+    def test_late_parser_failure_rolls_back_already_batched_records(self):
+        with patch.object(dataset_storage, "INSERT_BATCH_SIZE", 1):
+            response = self.import_dataset(b"company_name,industry\nAcme,Tech\nBeta,Sales\nBroken\n")
+        self.assert_upload_error(response, 400, "malformed_csv")
+        with self.session_factory() as session:
+            self.assertEqual(session.scalar(select(func.count()).select_from(Dataset)), 0)
+            self.assertEqual(session.scalar(select(func.count()).select_from(DatasetRecord)), 0)
+
+    def test_database_insert_and_commit_failures_leave_no_dataset(self):
+        original_execute = Session.execute
+
+        def fail_record_insert(session, statement, *args, **kwargs):
+            if "INSERT INTO dataset_records" in str(statement):
+                raise SQLAlchemyError("private database details")
+            return original_execute(session, statement, *args, **kwargs)
+
+        with patch.object(dataset_storage, "INSERT_BATCH_SIZE", 1), patch.object(Session, "execute", fail_record_insert):
+            insert_failure = self.import_dataset(b"company_name\nAcme\n")
+        self.assertEqual(insert_failure.status_code, 500)
+        self.assertEqual(insert_failure.json()["detail"]["code"], "dataset_storage_error")
+
+        with patch.object(Session, "commit", side_effect=SQLAlchemyError("private commit details")):
+            commit_failure = self.import_dataset(b"company_name\nBeta\n")
+        self.assertEqual(commit_failure.status_code, 500)
+        self.assertEqual(commit_failure.json()["detail"]["code"], "dataset_storage_error")
+        with self.session_factory() as session:
+            self.assertEqual(session.scalar(select(func.count()).select_from(Dataset)), 0)
+            self.assertEqual(session.scalar(select(func.count()).select_from(DatasetRecord)), 0)
+
+    def test_import_does_not_modify_account_records(self):
+        account = self.client.post("/accounts", json={"company_name": "Existing Account"}).json()
+        imported = self.import_dataset(b"company_name\nDataset Company\n")
+        self.assertEqual(imported.status_code, 201)
+        accounts = self.client.get("/accounts").json()
+        self.assertEqual([item["id"] for item in accounts], [account["id"]])
+
+    def test_dataset_limit_error_message_requires_deletion(self):
+        with patch.object(dataset_storage, "MAX_STORED_DATASETS", 0):
+            response = self.import_dataset(b"company_name\nBlocked\n")
+        self.assertIn("Delete an existing dataset", response.json()["detail"]["message"])
+
     def test_empty_file_is_rejected(self):
         self.assert_upload_error(self.upload(b""), 400, "empty_file")
         self.assert_upload_error(self.upload(b"\xef\xbb\xbf"), 400, "empty_file")
@@ -540,6 +793,9 @@ class DatasetUploadApiTests(unittest.TestCase):
 
     def test_request_guard_also_covers_clean_endpoint(self):
         self._assert_request_rejected_before_app(content_length=None, path="/datasets/clean")
+
+    def test_request_guard_also_covers_persistent_dataset_import(self):
+        self._assert_request_rejected_before_app(content_length=None, path="/datasets")
 
     def _assert_request_rejected_before_app(self, content_length, body=None, path="/datasets/upload"):
         if body is None:

@@ -3,7 +3,7 @@ import re
 import sqlite3
 from contextlib import closing
 from decimal import Decimal, InvalidOperation
-from typing import Any
+from typing import Any, Callable
 
 from app.services.csv_inspection import open_csv
 
@@ -16,6 +16,7 @@ _MAX_EMPLOYEE_COUNT_TEXT = str(MAX_EMPLOYEE_COUNT)
 _MISSING_MARKERS = {"", "null", "none", "n/a", "nan"}
 _MAX_EXAMPLES_PER_COLUMN = 5
 _MAX_EXAMPLE_VALUE_CHARS = 160
+MAX_IMPORT_ROWS = 50_000
 
 
 class DataCleaningError(Exception):
@@ -88,7 +89,12 @@ def _example_value(value: Any) -> str | None:
     return rendered
 
 
-def clean_csv(content: bytes, filename: str) -> dict[str, Any]:
+def clean_csv(
+    content: bytes,
+    filename: str,
+    row_consumer: Callable[[int, dict[str, Any]], None] | None = None,
+    max_rows: int | None = None,
+) -> dict[str, Any]:
     """Stream and clean a validated CSV, returning bounded report data only."""
     with open_csv(content, filename) as (original_headers, csv_rows):
         normalized_headers = [normalize_column_name(name) for name in original_headers]
@@ -114,6 +120,12 @@ def clean_csv(content: bytes, filename: str) -> dict[str, Any]:
             )
             for row in csv_rows:
                 original_rows += 1
+                if max_rows is not None and original_rows > max_rows:
+                    raise DataCleaningError(
+                        413,
+                        "dataset_row_limit_exceeded",
+                        f"CSV imports cannot exceed {max_rows:,} data rows.",
+                    )
                 cleaned_row: list[Any] = []
                 row_issues: list[tuple[int, Any, str]] = []
                 for index, (column, value) in enumerate(zip(normalized_headers, row)):
@@ -133,6 +145,8 @@ def clean_csv(content: bytes, filename: str) -> dict[str, Any]:
 
                 cleaned_rows += 1
                 cleaned_record = dict(zip(normalized_headers, cleaned_row))
+                if row_consumer is not None:
+                    row_consumer(original_rows, cleaned_record)
                 if len(preview) < 5:
                     preview.append(cleaned_record)
 

@@ -22,7 +22,7 @@ class DatasetRequestSizeLimit:
         self.app = app
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        if scope["type"] != "http" or scope["path"] not in {"/datasets/upload", "/datasets/clean"} or scope["method"] != "POST":
+        if scope["type"] != "http" or scope["path"] not in {"/datasets/upload", "/datasets/clean", "/datasets"} or scope["method"] != "POST":
             await self.app(scope, receive, send)
             return
 

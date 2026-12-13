@@ -31,7 +31,10 @@ class DatabaseFoundationTests(unittest.TestCase):
     def test_initialization_is_repeatable_and_creates_account_table(self):
         initialize_database(self.engine)
 
-        self.assertIn("accounts", inspect(self.engine).get_table_names())
+        table_names = inspect(self.engine).get_table_names()
+        self.assertIn("accounts", table_names)
+        self.assertIn("datasets", table_names)
+        self.assertIn("dataset_records", table_names)
         self.assertTrue(check_database_connection(self.engine))
 
     def test_database_dependency_yields_and_closes_a_session(self):

@@ -70,3 +70,55 @@ class CsvCleanReport(BaseModel):
     column_mapping: dict[str, str]
     status: Literal["completed", "completed_with_errors"]
     preview: list[dict[str, Any]]
+
+
+class DatasetSummary(BaseModel):
+    id: int
+    original_filename: str
+    created_at: datetime
+    original_rows: int
+    cleaned_rows: int
+    duplicate_rows_removed: int
+    original_columns: int
+    cleaned_columns: int
+    column_mapping: dict[str, str]
+    missing_values: dict[str, int]
+    invalid_values: dict[str, int]
+    status: Literal["completed", "completed_with_errors"]
+
+
+class DatasetImportResponse(DatasetSummary):
+    invalid_examples: dict[str, list[dict[str, Any]]]
+    preview: list[dict[str, Any]]
+
+
+class DatasetListItem(BaseModel):
+    id: int
+    original_filename: str
+    created_at: datetime
+    original_rows: int
+    cleaned_rows: int
+    duplicate_rows_removed: int
+    original_columns: int
+    cleaned_columns: int
+    status: Literal["completed", "completed_with_errors"]
+
+
+class DatasetListResponse(BaseModel):
+    items: list[DatasetListItem]
+    total: int
+    limit: int
+    offset: int
+
+
+class DatasetRecordRead(BaseModel):
+    source_row_number: int
+    data: dict[str, Any]
+
+
+class DatasetRecordsResponse(BaseModel):
+    dataset_id: int
+    total: int
+    limit: int
+    offset: int
+    records: list[DatasetRecordRead]

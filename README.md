@@ -2,7 +2,7 @@
 
 **Understand account intent. Prioritize the right B2B opportunities.**
 
-IntentIQ is an AI-powered B2B account intelligence platform project. Its intended purpose is to analyze company data, estimate purchase likelihood, explain estimates, and help teams prioritize accounts. The repository currently contains a frontend-only login and registration UI, a SQLite Account schema, and a database-aware backend health endpoint. Account analysis and machine learning are planned, not implemented.
+IntentIQ is an AI-powered B2B account intelligence platform project. Its intended purpose is to analyze company data, estimate purchase likelihood, explain estimates, and help teams prioritize accounts. The repository currently contains a frontend-only login and registration UI, Account CRUD, CSV inspection and cleaning, and local SQLite storage for imported cleaned datasets. Account analysis and machine learning are planned, not implemented.
 
 ## Business problem and relevance
 
@@ -17,7 +17,7 @@ B2B teams may have many potential accounts but limited time to research and prio
 
 ## Current features and planned modules
 
-**Implemented:** a React login and registration interface with client-side validation and mode switching, a FastAPI health endpoint, SQLite persistence, Account CRUD endpoints, a CSV inspection endpoint, and a CSV cleaning preview endpoint. The auth forms are presentation only; no credentials are sent, saved, or authenticated. CSV uploads are validated and processed for reports/previews but are not imported or retained beyond the request.
+**Implemented:** a React login and registration interface with client-side validation and mode switching, a FastAPI health endpoint, SQLite persistence, Account CRUD endpoints, CSV inspection and preview-only cleaning endpoints, and persistent cleaned dataset import and management endpoints. The auth forms are presentation only; no credentials are sent, saved, or authenticated.
 
 **Planned:** account data ingestion, prioritization and explainability, model training and inference, dashboard visualizations, authentication, and production deployment. These features are not available yet.
 
@@ -26,7 +26,7 @@ B2B teams may have many potential accounts but limited time to research and prio
 - **React** renders the browser interface; **Vite** runs and builds it.
 - **Tailwind CSS** provides utility-based styling through its Vite plugin.
 - **Python, FastAPI, and Uvicorn** provide the API application and local ASGI server; Python's standard `csv` module inspects uploaded CSV files.
-- **SQLite with SQLAlchemy** stores account records; a migration framework is not implemented.
+- **SQLite with SQLAlchemy** stores Account records, dataset metadata, and persisted cleaned dataset records; a migration framework is not implemented.
 - **Pandas, NumPy, scikit-learn, and Joblib** are approved future data-science tools; they are not installed or used yet.
 - Recharts and Framer Motion are approved for future interface work when needed. Three.js is optional only where a meaningful 3D view is justified. None are currently installed.
 
@@ -53,9 +53,9 @@ frontend/
 backend/
   app/
     api/          Account and dataset routes plus Pydantic schemas
-    database/     SQLite engine, session, base, and Account model
+    database/     SQLite engine, session, base, Account and dataset models
     ml/           Future model modules (currently empty)
-    services/     CSV inspection and future business services
+    services/     CSV inspection, cleaning, and dataset persistence
     main.py       FastAPI application, lifespan, and router registration
   requirements.txt      Runtime dependencies, including multipart upload parsing
   requirements-dev.txt  HTTP test client dependency
@@ -96,7 +96,7 @@ The health endpoint is available at `http://127.0.0.1:8000/health`. The API's in
 
 ## Database setup
 
-The backend initializes the SQLite schema on application startup. From `backend/`, the default database file is `intentiq.db`. Set `INTENTIQ_DATABASE_URL` before startup to select another SQLite location; tests use isolated temporary database files. The `accounts` table stores company name, industry, website/domain, employee count, annual revenue, country/region, and database-generated creation/update timestamps. Company name is required and cannot be blank; optional fields allow nulls, employee count and revenue cannot be negative, and a non-null website must be unique. No migration framework exists yet.
+The backend initializes the SQLite schema on application startup. From `backend/`, the default database file is `intentiq.db`. Set `INTENTIQ_DATABASE_URL` before startup to select another SQLite location; tests use isolated temporary database files. The `accounts` table stores company name, industry, website/domain, employee count, annual revenue, country/region, and database-generated creation/update timestamps. Company name is required and cannot be blank; optional fields allow nulls, employee count and revenue cannot be negative, and a non-null website must be unique. Dataset metadata and cleaned row JSON are stored in separate `datasets` and `dataset_records` tables. No migration framework exists yet; startup creates missing tables but does not migrate existing schemas.
 
 ## API reference
 
@@ -110,6 +110,11 @@ The backend initializes the SQLite schema on application startup. From `backend/
 | `DELETE` | `/accounts/{account_id}` | `204` | Deletes an account and returns no response body. Missing accounts return `404`. |
 | `POST` | `/datasets/upload` | `200` | Inspects one CSV upload and returns a validation and summary report. Does not store or import rows. |
 | `POST` | `/datasets/clean` | `200` | Cleans a CSV in memory/temporary resources and returns a processing report and up to five cleaned records. Does not persist records. |
+| `POST` | `/datasets` | `201` | Cleans and stores a CSV dataset atomically; returns metadata and at most five preview rows. |
+| `GET` | `/datasets` | `200` | Lists dataset summaries, newest first; `limit` defaults to 25 (maximum 100), `offset` defaults to 0. |
+| `GET` | `/datasets/{dataset_id}` | `200` | Returns metadata and cleaning summary, never all records. |
+| `GET` | `/datasets/{dataset_id}/records` | `200` | Returns cleaned records in source order; `limit` defaults to 25 (maximum 100), `offset` defaults to 0. |
+| `DELETE` | `/datasets/{dataset_id}` | `204` | Deletes dataset metadata and records transactionally. |
 
 Account create and update requests accept `company_name` (required), `industry`, `website`, `employee_count`, `annual_revenue`, and `country_region`. Optional fields may be null or omitted. PUT is a full replacement: omitted optional fields are reset to null. Blank company names, negative numeric values, malformed IDs, and non-positive IDs return `422`; a positive ID with no matching account returns `404`. Duplicate non-null websites return `409` with `{"detail":{"code":"account_conflict","message":"An account with this website/domain already exists."}}`. Missing records return a `detail` object with code `account_not_found`. Responses include the stored fields, integer ID, and creation/update timestamps. The list endpoint currently returns every account without pagination. No prediction or analytics API exists yet.
 
@@ -176,6 +181,14 @@ For a CSV containing `company_name,employees` then `Example Co,12`, the report i
 }
 ```
 
+### Persistent dataset import and management
+
+`POST /datasets` uses the same multipart field, request and file limits, parser protections, and Task 08 cleaning rules. It permits at most 50,000 original data rows per import (duplicates count toward the limit) and at most 20 stored datasets. Exceeding the row limit returns `413`; reaching the dataset limit returns `409` with a message to delete an existing dataset. Imports are never silently truncated.
+
+Each dataset stores sanitized filename metadata, timestamps, row and column counts, duplicate counts, cleaning status, column mappings, and bounded validation summaries. Each retained unique cleaned row is stored as JSON text with its source data-row number; unknown columns and invalid supported-field values follow the existing cleaning rules. Records are inserted in batches inside one transaction. A parser or database failure rolls back the metadata and every record. The original CSV is not stored. Listing and record retrieval are paginated, and record results preserve source-row order. `GET /datasets/{dataset_id}` returns summary metadata only.
+
+Dataset persistence stores uploaded business data, including unknown fields and invalid values retained by cleaning. Dataset APIs have no authentication or ownership controls and are for local development only. Do not expose this backend to untrusted users or deploy it publicly until access controls are implemented. Delete datasets when no longer needed; no automatic retention or deletion is configured.
+
 ### Example: create and retrieve an account
 
 With the backend running, use PowerShell:
@@ -199,7 +212,7 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8000/accounts/$($account.id)"
 
 ## Data and privacy
 
-No dataset is bundled. CSV uploads can be inspected or cleaned; cleaning returns a processing report and at most five cleaned preview records. Uploaded and cleaned datasets are not permanently stored or imported. The request spool and duplicate-detection SQLite index may briefly contain uploaded data in operating-system temporary storage and are closed after processing. Do not upload private customer data without authorization, and do not commit private account data, credentials, or tokens. Future data ingestion must document dataset provenance, permitted use, fields, retention, and privacy handling.
+No dataset is bundled. `/datasets/upload` and `/datasets/clean` remain transient; cleaning returns a report and at most five preview rows. `/datasets` deliberately persists cleaned records and metadata in the configured SQLite database until the dataset is deleted. The original CSV is not retained. Request spools and temporary duplicate-detection indexes may briefly contain uploaded data in operating-system temporary storage and are closed after processing. Dataset endpoints lack authentication and are local-development-only. Do not upload private customer data without authorization, expose the backend to untrusted users, or commit private account data, credentials, or tokens. Future data ingestion must document dataset provenance, permitted use, fields, retention, and privacy handling.
 
 ## Machine-learning methodology
 
@@ -234,4 +247,4 @@ Deployment is not configured. Add deployment instructions and URLs only after a 
 
 ## Limitations and future improvements
 
-The application currently has a frontend-only login and registration interface, SQLite Account persistence and CRUD endpoints, a database-aware health endpoint, CSV inspection, and transient CSV cleaning/preprocessing. It has no authentication service, CSV-to-account import, trained model, dashboard, or production deployment. Future work should add these capabilities incrementally, with real data, appropriate validation, and clear explanations.
+The application currently has a frontend-only login and registration interface, SQLite Account persistence and CRUD endpoints, persistent cleaned dataset storage, a database-aware health endpoint, CSV inspection, and transient CSV cleaning/preprocessing. It has no authentication service, CSV-to-account import, trained model, dashboard, or production deployment. Dataset APIs are not suitable for public deployment without access controls. Future work should add capabilities incrementally, with real data, appropriate validation, and clear explanations.

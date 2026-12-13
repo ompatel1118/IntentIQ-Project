@@ -1,13 +1,35 @@
-from fastapi import APIRouter, File, HTTPException, UploadFile
-from starlette.concurrency import run_in_threadpool
+import json
 
-from app.api.schemas import CsvCleanReport, CsvUploadReport
+from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from starlette.concurrency import run_in_threadpool
+from sqlalchemy import func, select
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from app.api.schemas import (
+    CsvCleanReport,
+    CsvUploadReport,
+    DatasetImportResponse,
+    DatasetListItem,
+    DatasetListResponse,
+    DatasetRecordsResponse,
+    DatasetSummary,
+)
+from app.database.models import Dataset, DatasetRecord
+from app.database.session import get_db
 from app.services.csv_inspection import (
     MAX_UPLOAD_BYTES,
     CsvInspectionError,
     inspect_csv,
 )
 from app.services.data_cleaning import DataCleaningError, clean_csv
+from app.services.dataset_storage import (
+    DatasetLimitError,
+    DatasetStoreError,
+    decode_summary,
+    delete_dataset,
+    persist_cleaned_dataset,
+)
 
 router = APIRouter(prefix="/datasets", tags=["datasets"])
 READ_CHUNK_BYTES = 64 * 1024
@@ -59,3 +81,106 @@ async def clean_dataset(file: UploadFile = File(...)) -> CsvCleanReport:
             _raise_csv_error(error)
     finally:
         await file.close()
+
+
+@router.post("", response_model=DatasetImportResponse, status_code=status.HTTP_201_CREATED)
+async def import_dataset(
+    file: UploadFile = File(...),
+    db: Session = Depends(get_db),
+) -> DatasetImportResponse:
+    try:
+        content = await _read_upload(file)
+        try:
+            return await run_in_threadpool(persist_cleaned_dataset, db, content, file.filename or "")
+        except (CsvInspectionError, DataCleaningError, DatasetLimitError) as error:
+            _raise_csv_error(error)
+        except DatasetStoreError as error:
+            raise HTTPException(
+                status_code=500,
+                detail={"code": "dataset_storage_error", "message": "The dataset could not be stored."},
+            ) from error
+    finally:
+        await file.close()
+
+
+@router.get("", response_model=DatasetListResponse)
+def list_datasets(
+    limit: int = Query(default=25, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+) -> DatasetListResponse:
+    try:
+        total = db.scalar(select(func.count()).select_from(Dataset)) or 0
+        datasets = db.scalars(
+            select(Dataset).order_by(Dataset.created_at.desc(), Dataset.id.desc()).limit(limit).offset(offset)
+        ).all()
+        return DatasetListResponse(
+            items=[
+                DatasetListItem(
+                    id=dataset.id,
+                    original_filename=dataset.original_filename,
+                    created_at=dataset.created_at,
+                    original_rows=dataset.original_rows,
+                    cleaned_rows=dataset.cleaned_rows,
+                    duplicate_rows_removed=dataset.duplicate_rows_removed,
+                    original_columns=dataset.original_columns,
+                    cleaned_columns=dataset.cleaned_columns,
+                    status=dataset.cleaning_status,
+                )
+                for dataset in datasets
+            ],
+            total=total,
+            limit=limit,
+            offset=offset,
+        )
+    except SQLAlchemyError as error:
+        raise HTTPException(500, detail={"code": "dataset_storage_error", "message": "Datasets could not be retrieved."}) from error
+
+
+@router.get("/{dataset_id}/records", response_model=DatasetRecordsResponse)
+def list_dataset_records(
+    dataset_id: int,
+    limit: int = Query(default=25, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    db: Session = Depends(get_db),
+) -> DatasetRecordsResponse:
+    dataset = db.get(Dataset, dataset_id)
+    if dataset is None:
+        raise HTTPException(404, detail={"code": "dataset_not_found", "message": "Dataset not found."})
+    total = db.scalar(
+        select(func.count()).select_from(DatasetRecord).where(DatasetRecord.dataset_id == dataset_id)
+    ) or 0
+    records = db.scalars(
+        select(DatasetRecord)
+        .where(DatasetRecord.dataset_id == dataset_id)
+        .order_by(DatasetRecord.source_row_number)
+        .limit(limit)
+        .offset(offset)
+    ).all()
+    return DatasetRecordsResponse(
+        dataset_id=dataset_id,
+        total=total,
+        limit=limit,
+        offset=offset,
+        records=[
+            {"source_row_number": record.source_row_number, "data": json.loads(record.cleaned_data_json)}
+            for record in records
+        ],
+    )
+
+
+@router.get("/{dataset_id}", response_model=DatasetSummary)
+def get_dataset(dataset_id: int, db: Session = Depends(get_db)) -> DatasetSummary:
+    dataset = db.get(Dataset, dataset_id)
+    if dataset is None:
+        raise HTTPException(404, detail={"code": "dataset_not_found", "message": "Dataset not found."})
+    return DatasetSummary.model_validate(decode_summary(dataset))
+
+
+@router.delete("/{dataset_id}", status_code=status.HTTP_204_NO_CONTENT)
+def remove_dataset(dataset_id: int, db: Session = Depends(get_db)) -> None:
+    try:
+        if not delete_dataset(db, dataset_id):
+            raise HTTPException(404, detail={"code": "dataset_not_found", "message": "Dataset not found."})
+    except DatasetStoreError as error:
+        raise HTTPException(500, detail={"code": "dataset_storage_error", "message": "The dataset could not be deleted."}) from error
