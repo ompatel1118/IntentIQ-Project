@@ -122,3 +122,22 @@ class DatasetRecordsResponse(BaseModel):
     limit: int
     offset: int
     records: list[DatasetRecordRead]
+
+
+class FeaturePreviewRecord(BaseModel):
+    source_row_number: int
+    features: dict[str, Any]
+    quality: dict[str, str]
+
+
+class FeatureEngineeringResponse(BaseModel):
+    dataset_id: int
+    available_canonical_fields: list[str]
+    feature_availability: dict[str, bool]
+    unavailable_features: list[str]
+    feature_types: dict[str, str]
+    total_processed_records: int
+    missing_values: dict[str, int]
+    invalid_values: dict[str, int]
+    aggregate_statistics: dict[str, dict[str, Any]]
+    preview: list[FeaturePreviewRecord]

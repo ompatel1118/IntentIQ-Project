@@ -14,6 +14,7 @@ from app.api.schemas import (
     DatasetListResponse,
     DatasetRecordsResponse,
     DatasetSummary,
+    FeatureEngineeringResponse,
 )
 from app.database.models import Dataset, DatasetRecord
 from app.database.session import get_db
@@ -29,6 +30,11 @@ from app.services.dataset_storage import (
     decode_summary,
     delete_dataset,
     persist_cleaned_dataset,
+)
+from app.services.feature_engineering import (
+    FeatureDatasetNotFound,
+    MalformedFeatureDatasetData,
+    generate_dataset_features,
 )
 
 router = APIRouter(prefix="/datasets", tags=["datasets"])
@@ -167,6 +173,27 @@ def list_dataset_records(
             for record in records
         ],
     )
+
+
+@router.get("/{dataset_id}/features", response_model=FeatureEngineeringResponse)
+def get_dataset_features(dataset_id: int, db: Session = Depends(get_db)) -> FeatureEngineeringResponse:
+    try:
+        return FeatureEngineeringResponse.model_validate(generate_dataset_features(db, dataset_id))
+    except FeatureDatasetNotFound as error:
+        raise HTTPException(
+            404,
+            detail={"code": "dataset_not_found", "message": "Dataset not found."},
+        ) from error
+    except MalformedFeatureDatasetData as error:
+        raise HTTPException(
+            500,
+            detail={"code": "dataset_data_error", "message": "Stored dataset data could not be processed."},
+        ) from error
+    except SQLAlchemyError as error:
+        raise HTTPException(
+            500,
+            detail={"code": "dataset_storage_error", "message": "Feature data could not be retrieved."},
+        ) from error
 
 
 @router.get("/{dataset_id}", response_model=DatasetSummary)

@@ -6,7 +6,7 @@ IntentIQ is an AI-powered B2B account intelligence platform project. Its intende
 
 ## Business problem and relevance
 
-B2B teams may have many potential accounts but limited time to research and prioritize them. Account intelligence can help organize company signals and guide outreach. IntentIQ aims to support that workflow with transparent, data-grounded analysis. No customer data, predictions, or business analytics are included in the current foundation.
+B2B teams may have many potential accounts but limited time to research and prioritize them. Account intelligence can help organize company signals and guide outreach. IntentIQ aims to support that workflow with transparent, data-grounded analysis. No customer dataset is bundled; current feature summaries are descriptive and do not provide purchase-intent predictions.
 
 ## Objectives
 
@@ -17,9 +17,9 @@ B2B teams may have many potential accounts but limited time to research and prio
 
 ## Current features and planned modules
 
-**Implemented:** a React login and registration interface with client-side validation and mode switching, a FastAPI health endpoint, SQLite persistence, Account CRUD endpoints, CSV inspection and preview-only cleaning endpoints, and persistent cleaned dataset import and management endpoints. The auth forms are presentation only; no credentials are sent, saved, or authenticated.
+**Implemented:** a React login and registration interface with client-side validation and mode switching, a FastAPI health endpoint, SQLite persistence, Account CRUD endpoints, CSV inspection and preview-only cleaning endpoints, persistent cleaned dataset import and management endpoints, and on-demand dataset-specific feature summaries/previews. The auth forms are presentation only; no credentials are sent, saved, or authenticated.
 
-**Planned:** account data ingestion, prioritization and explainability, model training and inference, dashboard visualizations, authentication, and production deployment. These features are not available yet.
+**Planned:** CSV-to-Account import, prioritization and explainability, model training and inference, dashboard visualizations, authentication, and production deployment. These features are not available yet.
 
 ## Technology stack
 
@@ -114,9 +114,10 @@ The backend initializes the SQLite schema on application startup. From `backend/
 | `GET` | `/datasets` | `200` | Lists dataset summaries, newest first; `limit` defaults to 25 (maximum 100), `offset` defaults to 0. |
 | `GET` | `/datasets/{dataset_id}` | `200` | Returns metadata and cleaning summary, never all records. |
 | `GET` | `/datasets/{dataset_id}/records` | `200` | Returns cleaned records in source order; `limit` defaults to 25 (maximum 100), `offset` defaults to 0. |
+| `GET` | `/datasets/{dataset_id}/features` | `200` | Calculates dataset-specific features on demand and returns aggregate quality/statistics plus at most five feature rows. Missing datasets return `404`. |
 | `DELETE` | `/datasets/{dataset_id}` | `204` | Deletes dataset metadata and records transactionally. |
 
-Account create and update requests accept `company_name` (required), `industry`, `website`, `employee_count`, `annual_revenue`, and `country_region`. Optional fields may be null or omitted. PUT is a full replacement: omitted optional fields are reset to null. Blank company names, negative numeric values, malformed IDs, and non-positive IDs return `422`; a positive ID with no matching account returns `404`. Duplicate non-null websites return `409` with `{"detail":{"code":"account_conflict","message":"An account with this website/domain already exists."}}`. Missing records return a `detail` object with code `account_not_found`. Responses include the stored fields, integer ID, and creation/update timestamps. The list endpoint currently returns every account without pagination. No prediction or analytics API exists yet.
+Account create and update requests accept `company_name` (required), `industry`, `website`, `employee_count`, `annual_revenue`, and `country_region`. Optional fields may be null or omitted. PUT is a full replacement: omitted optional fields are reset to null. Blank company names, negative numeric values, malformed IDs, and non-positive IDs return `422`; a positive ID with no matching account returns `404`. Duplicate non-null websites return `409` with `{"detail":{"code":"account_conflict","message":"An account with this website/domain already exists."}}`. Missing records return a `detail` object with code `account_not_found`. Responses include the stored fields, integer ID, and creation/update timestamps. The list endpoint currently returns every account without pagination. Descriptive feature engineering and aggregate feature-quality statistics are available through `GET /datasets/{dataset_id}/features`; purchase-intent prediction and model-training APIs are not implemented yet.
 
 ### CSV upload validation
 
@@ -189,6 +190,14 @@ Each dataset stores sanitized filename metadata, timestamps, row and column coun
 
 Dataset persistence stores uploaded business data, including unknown fields and invalid values retained by cleaning. Dataset APIs have no authentication or ownership controls and are for local development only. Do not expose this backend to untrusted users or deploy it publicly until access controls are implemented. Delete datasets when no longer needed; no automatic retention or deletion is configured.
 
+### On-demand feature engineering
+
+`GET /datasets/{dataset_id}/features` derives features from the selected dataset's normalized schema and persisted cleaned rows. It reads records in bounded batches, reports available canonical fields, and returns aggregate results with at most five feature examples. It does not save features or modify dataset metadata or records. A column absent from a dataset is reported as unavailable, not as missing for every row; unknown columns are retained in storage but are not automatically turned into features.
+
+Available features are the valid integer `employee_count`, precision-preserving decimal-string `annual_revenue`, case/whitespace-normalized `industry` and combined `country_region`, `website_present` (presence only; URL/domain validity is not checked), and `profile_completeness`. Completeness is the ratio of populated valid values across canonical fields present in that dataset schema. Missing and invalid counts are reported separately; an empty required `company_name` is counted as both missing and invalid under the existing cleaner's required-field rule. Invalid numeric values do not become zero or count as complete. `NA` remains a value as in Task 08. No employee or revenue bands are created. Revenue currency is unknown, and `country_region` is not split into geographic facts.
+
+These are descriptive data features, not purchase-intent scores or predictions. No model is trained, no category vocabulary is fitted, and no source row is changed. Future model preparation must keep missing and invalid values distinct and fit any learned encoders or scalers only on training data.
+
 ### Example: create and retrieve an account
 
 With the backend running, use PowerShell:
@@ -247,4 +256,4 @@ Deployment is not configured. Add deployment instructions and URLs only after a 
 
 ## Limitations and future improvements
 
-The application currently has a frontend-only login and registration interface, SQLite Account persistence and CRUD endpoints, persistent cleaned dataset storage, a database-aware health endpoint, CSV inspection, and transient CSV cleaning/preprocessing. It has no authentication service, CSV-to-account import, trained model, dashboard, or production deployment. Dataset APIs are not suitable for public deployment without access controls. Future work should add capabilities incrementally, with real data, appropriate validation, and clear explanations.
+The application currently has a frontend-only login and registration interface, SQLite Account persistence and CRUD endpoints, persistent cleaned dataset storage, on-demand dataset feature engineering, a database-aware health endpoint, CSV inspection, and transient CSV cleaning/preprocessing. It has no authentication service, CSV-to-account import, trained model, purchase-intent prediction, dashboard, or production deployment. Dataset APIs are not suitable for public deployment without access controls. Revenue currency and standardized geography are not available in the imported schema. Future work should add capabilities incrementally, with real data, appropriate validation, and clear explanations.
