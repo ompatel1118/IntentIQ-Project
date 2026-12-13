@@ -1,0 +1,41 @@
+# JavaScript dependencies and build output
+node_modules/
+dist/
+coverage/
+.vite/
+
+# Python environments, bytecode, and test/tool caches
+.venv/
+venv/
+env/
+__pycache__/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Environment files and local secrets
+.env
+.env.*
+!.env.example
+
+# SQLite databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Generated ML artifacts and temporary files
+*.joblib
+*.pkl
+*.pickle
+*.onnx
+*.pt
+*.pth
+*.tmp
+*.temp
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+.vscode/
