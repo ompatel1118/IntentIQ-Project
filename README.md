@@ -17,22 +17,22 @@ B2B teams may have many potential accounts but limited time to research and prio
 
 ## Current features and planned modules
 
-**Implemented:** a React login and registration interface with client-side validation and mode switching, a FastAPI `GET /health` endpoint, and a SQLite database foundation with an Account table. The auth forms are presentation only; no credentials are sent, saved, or authenticated. There are no account CRUD API routes yet.
+**Implemented:** a React login and registration interface with client-side validation and mode switching, a FastAPI health endpoint, SQLite persistence, and Account CRUD endpoints. The auth forms are presentation only; no credentials are sent, saved, or authenticated.
 
-**Planned:** account ingestion and management APIs, prioritization and explainability, model training and inference, dashboard visualizations, authentication, and production deployment. These features are not available yet.
+**Planned:** account data ingestion, prioritization and explainability, model training and inference, dashboard visualizations, authentication, and production deployment. These features are not available yet.
 
 ## Technology stack
 
 - **React** renders the browser interface; **Vite** runs and builds it.
 - **Tailwind CSS** provides utility-based styling through its Vite plugin.
 - **Python, FastAPI, and Uvicorn** provide the API application and local ASGI server.
-- **SQLite with SQLAlchemy** stores the current account schema; application data APIs and migrations are not implemented.
+- **SQLite with SQLAlchemy** stores account records; a migration framework is not implemented.
 - **Pandas, NumPy, scikit-learn, and Joblib** are approved future data-science tools; they are not installed or used yet.
 - Recharts and Framer Motion are approved for future interface work when needed. Three.js is optional only where a meaningful 3D view is justified. None are currently installed.
 
 ## Architecture
 
-The browser application is under `frontend/`. The API application is under `backend/app/`, initializes the SQLite schema at startup, and reports database connectivity through its health route. Account APIs and ML functionality are not implemented. See [docs/architecture.md](docs/architecture.md).
+The browser application is under `frontend/`. The API application is under `backend/app/`, initializes the SQLite schema at startup, provides Account CRUD routes, and reports database connectivity through its health route. ML functionality is not implemented. See [docs/architecture.md](docs/architecture.md).
 
 ## Repository structure
 
@@ -52,13 +52,14 @@ frontend/
   vite.config.js
 backend/
   app/
-    api/          Future API modules (currently empty)
+    api/          Account routes and Pydantic request/response schemas
     database/     SQLite engine, session, base, and Account model
     ml/           Future model modules (currently empty)
     services/     Future business services (currently empty)
-    main.py       FastAPI application and health endpoint
+    main.py       FastAPI application, lifespan, and router registration
   requirements.txt
-  tests/          Isolated database foundation tests
+  requirements-dev.txt  HTTP test client dependency
+  tests/          Isolated database and CRUD API tests
 docs/
   architecture.md
 ```
@@ -95,15 +96,41 @@ The health endpoint is available at `http://127.0.0.1:8000/health`. The API's in
 
 ## Database setup
 
-The backend initializes the SQLite schema on application startup. From `backend/`, the default database file is `intentiq.db`. Set `INTENTIQ_DATABASE_URL` before startup to select another SQLite location; tests use isolated temporary database files. The `accounts` table stores company name, industry, website/domain, employee count, annual revenue, country/region, and database-generated creation/update timestamps. Company name is required and cannot be blank; optional fields allow nulls, employee count and revenue cannot be negative, and a non-null website must be unique. No migration framework or account CRUD API exists yet.
+The backend initializes the SQLite schema on application startup. From `backend/`, the default database file is `intentiq.db`. Set `INTENTIQ_DATABASE_URL` before startup to select another SQLite location; tests use isolated temporary database files. The `accounts` table stores company name, industry, website/domain, employee count, annual revenue, country/region, and database-generated creation/update timestamps. Company name is required and cannot be blank; optional fields allow nulls, employee count and revenue cannot be negative, and a non-null website must be unique. No migration framework exists yet.
 
 ## API reference
 
-| Method | Path | Current behavior |
-| --- | --- | --- |
-| `GET` | `/health` | Returns application status and `database.status` (`connected` or `unavailable`) without exposing connection details |
+| Method | Path | Success | Behavior |
+| --- | --- | --- | --- |
+| `GET` | `/health` | `200` | Returns application status and `database.status` (`connected` or `unavailable`) without exposing connection details. |
+| `POST` | `/accounts` | `201` | Creates an account and returns its fields, ID, and timestamps. Duplicate websites return `409`. |
+| `GET` | `/accounts` | `200` | Returns all accounts as an array ordered by ID; returns `[]` when empty. |
+| `GET` | `/accounts/{account_id}` | `200` | Returns one account. Missing accounts return `404`. |
+| `PUT` | `/accounts/{account_id}` | `200` | Replaces an account. Missing accounts return `404`; duplicate websites return `409`. |
+| `DELETE` | `/accounts/{account_id}` | `204` | Deletes an account and returns no response body. Missing accounts return `404`. |
 
-No account, prediction, or analytics API exists yet.
+Account create and update requests accept `company_name` (required), `industry`, `website`, `employee_count`, `annual_revenue`, and `country_region`. Optional fields may be null or omitted. PUT is a full replacement: omitted optional fields are reset to null. Blank company names, negative numeric values, malformed IDs, and non-positive IDs return `422`; a positive ID with no matching account returns `404`. Duplicate non-null websites return `409` with `{"detail":{"code":"account_conflict","message":"An account with this website/domain already exists."}}`. Missing records return a `detail` object with code `account_not_found`. Responses include the stored fields, integer ID, and creation/update timestamps. The list endpoint currently returns every account without pagination. No prediction or analytics API exists yet.
+
+### Example: create and retrieve an account
+
+With the backend running, use PowerShell:
+
+```powershell
+$payload = @{
+  company_name = "Example Systems"
+  industry = "Technology"
+  website = "https://example.com"
+  employee_count = 42
+  annual_revenue = "1250000.50"
+  country_region = "United States"
+} | ConvertTo-Json
+
+$account = Invoke-RestMethod -Method Post `
+  -Uri "http://127.0.0.1:8000/accounts" `
+  -ContentType "application/json" -Body $payload
+
+Invoke-RestMethod -Uri "http://127.0.0.1:8000/accounts/$($account.id)"
+```
 
 ## Data and privacy
 
@@ -115,10 +142,11 @@ No model or prediction functionality is implemented. When introduced, document t
 
 ## Testing
 
-Run the database foundation tests with:
+Run the backend database and API tests with:
 
 ```powershell
 Set-Location backend
+python -m pip install -r requirements-dev.txt
 .\.venv\Scripts\python.exe -m unittest discover -s tests -v
 ```
 
@@ -141,4 +169,4 @@ Deployment is not configured. Add deployment instructions and URLs only after a 
 
 ## Limitations and future improvements
 
-The application currently has a frontend-only login and registration interface, a SQLite account schema, and a database-aware health endpoint. It has no authentication service, account ingestion or CRUD API, trained model, dashboard, or production deployment. Future work should add these capabilities incrementally, with real data, appropriate validation, and clear explanations.
+The application currently has a frontend-only login and registration interface, SQLite Account persistence, CRUD endpoints, and a database-aware health endpoint. It has no authentication service, account data ingestion, trained model, dashboard, or production deployment. Future work should add these capabilities incrementally, with real data, appropriate validation, and clear explanations.

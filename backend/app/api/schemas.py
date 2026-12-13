@@ -1,0 +1,46 @@
+from datetime import datetime
+from decimal import Decimal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+
+class AccountCreate(BaseModel):
+    company_name: str = Field(min_length=1, max_length=255)
+    industry: str | None = Field(default=None, max_length=150)
+    website: str | None = Field(default=None, max_length=255)
+    employee_count: int | None = Field(default=None, ge=0)
+    annual_revenue: Decimal | None = Field(default=None, ge=0, max_digits=18, decimal_places=2)
+    country_region: str | None = Field(default=None, max_length=100)
+
+    @field_validator("company_name")
+    @classmethod
+    def company_name_must_not_be_blank(cls, value: str) -> str:
+        value = value.strip()
+        if not value:
+            raise ValueError("Company name cannot be blank.")
+        return value
+
+    @field_validator("website")
+    @classmethod
+    def empty_website_becomes_null(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return value.strip() or None
+
+
+class AccountUpdate(AccountCreate):
+    """Full replacement payload; omitted optional fields are reset to null."""
+
+
+class AccountRead(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int
+    company_name: str
+    industry: str | None
+    website: str | None
+    employee_count: int | None
+    annual_revenue: Decimal | None
+    country_region: str | None
+    created_at: datetime
+    updated_at: datetime
