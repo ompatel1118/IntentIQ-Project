@@ -1,5 +1,6 @@
 from datetime import datetime
 from decimal import Decimal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -55,3 +56,17 @@ class CsvUploadReport(BaseModel):
     preview: list[dict[str, str | None]]
     missing_values: dict[str, int]
     duplicate_rows: int
+
+
+class CsvCleanReport(BaseModel):
+    original_rows: int
+    cleaned_rows: int
+    original_columns: int
+    cleaned_columns: int
+    duplicate_rows_removed: int
+    missing_values: dict[str, int]
+    invalid_values: dict[str, int]
+    invalid_examples: dict[str, list[dict[str, Any]]]
+    column_mapping: dict[str, str]
+    status: Literal["completed", "completed_with_errors"]
+    preview: list[dict[str, Any]]

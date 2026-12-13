@@ -5,9 +5,9 @@ import json
 import re
 import sqlite3
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 MAX_UPLOAD_BYTES = 10 * 1024 * 1024
 MAX_COLUMNS = 2000
@@ -85,8 +85,9 @@ def _guard_header_columns(text: str) -> None:
         index += 1
 
 
-def inspect_csv(content: bytes, filename: str) -> dict[str, Any]:
-    """Validate and summarize a bounded UTF-8 CSV without persisting the upload."""
+@contextmanager
+def open_csv(content: bytes, filename: str) -> Iterator[tuple[list[str], Iterator[list[str]]]]:
+    """Validate CSV headers and expose a bounded row iterator."""
     if Path(filename).suffix.casefold() != ".csv":
         raise _error(415, "unsupported_file_type", "Upload a file with a .csv extension.")
     if not content or not content.strip():
@@ -122,51 +123,67 @@ def inspect_csv(content: bytes, filename: str) -> dict[str, Any]:
             if len(normalized_headers) != len(set(normalized_headers)):
                 raise _error(400, "duplicate_headers", "CSV column names must be unique, ignoring case and surrounding spaces.")
 
-            rows = 0
-            duplicate_rows = 0
-            preview: list[dict[str, str | None]] = []
-            missing_values = {name: 0 for name in header}
-            inferred_types: list[str | None] = [None] * len(header)
+            def validated_rows() -> Iterator[list[str]]:
+                try:
+                    for row in reader:
+                        if not row:
+                            continue
+                        if len(row) != len(header):
+                            raise _error(400, "malformed_csv", "Every data row must match the number of header columns.")
+                        yield row
+                except csv.Error as error:
+                    raise _csv_error(error) from error
 
-            with closing(sqlite3.connect("")) as duplicate_db:
-                duplicate_db.execute(
-                    "CREATE TABLE seen_rows (row_hash BLOB NOT NULL, row_value BLOB NOT NULL, "
-                    "PRIMARY KEY (row_hash, row_value)) WITHOUT ROWID"
-                )
-                for row in reader:
-                    if not row:
-                        continue
-                    if len(row) != len(header):
-                        raise _error(400, "malformed_csv", "Every data row must match the number of header columns.")
-
-                    rows += 1
-                    for index, value in enumerate(row):
-                        if not value.strip():
-                            missing_values[header[index]] += 1
-                        else:
-                            inferred = _detected_type(value)
-                            inferred_types[index] = _merge_type(inferred_types[index], inferred)
-
-                    if len(preview) < 5:
-                        preview.append({
-                            name: value if value.strip() else None
-                            for name, value in zip(header, row)
-                        })
-
-                    row_value = json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-                    row_hash = hashlib.sha256(row_value).digest()
-                    cursor = duplicate_db.execute(
-                        "INSERT OR IGNORE INTO seen_rows (row_hash, row_value) VALUES (?, ?)",
-                        (row_hash, row_value),
-                    )
-                    if cursor.rowcount == 0:
-                        duplicate_rows += 1
+            yield header, validated_rows()
         except csv.Error as error:
-            if "field larger than field limit" in str(error):
-                raise _error(400, "field_too_large", f"CSV fields may not exceed {MAX_FIELD_CHARS} characters.") from error
-            raise _error(400, "malformed_csv", "The uploaded content is not a valid CSV file.") from error
+            raise _csv_error(error) from error
         finally:
             csv.field_size_limit(previous_field_limit)
+
+
+def _csv_error(error: csv.Error) -> CsvInspectionError:
+    if "field larger than field limit" in str(error):
+        return _error(400, "field_too_large", f"CSV fields may not exceed {MAX_FIELD_CHARS} characters.")
+    return _error(400, "malformed_csv", "The uploaded content is not a valid CSV file.")
+
+
+def inspect_csv(content: bytes, filename: str) -> dict[str, Any]:
+    """Validate and summarize a bounded UTF-8 CSV without persisting the upload."""
+    with open_csv(content, filename) as (header, rows_iterator):
+        rows = 0
+        duplicate_rows = 0
+        preview: list[dict[str, str | None]] = []
+        missing_values = {name: 0 for name in header}
+        inferred_types: list[str | None] = [None] * len(header)
+
+        with closing(sqlite3.connect("")) as duplicate_db:
+            duplicate_db.execute(
+                "CREATE TABLE seen_rows (row_hash BLOB NOT NULL, row_value BLOB NOT NULL, "
+                "PRIMARY KEY (row_hash, row_value)) WITHOUT ROWID"
+            )
+            for row in rows_iterator:
+                rows += 1
+                for index, value in enumerate(row):
+                    if not value.strip():
+                        missing_values[header[index]] += 1
+                    else:
+                        inferred = _detected_type(value)
+                        inferred_types[index] = _merge_type(inferred_types[index], inferred)
+
+                if len(preview) < 5:
+                    preview.append({
+                        name: value if value.strip() else None
+                        for name, value in zip(header, row)
+                    })
+
+                row_value = json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+                row_hash = hashlib.sha256(row_value).digest()
+                cursor = duplicate_db.execute(
+                    "INSERT OR IGNORE INTO seen_rows (row_hash, row_value) VALUES (?, ?)",
+                    (row_hash, row_value),
+                )
+                if cursor.rowcount == 0:
+                    duplicate_rows += 1
 
     if rows == 0:
         raise _error(400, "no_data_rows", "The CSV must contain at least one data row.")

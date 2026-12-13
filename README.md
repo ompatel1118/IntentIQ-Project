@@ -17,7 +17,7 @@ B2B teams may have many potential accounts but limited time to research and prio
 
 ## Current features and planned modules
 
-**Implemented:** a React login and registration interface with client-side validation and mode switching, a FastAPI health endpoint, SQLite persistence, Account CRUD endpoints, and a CSV inspection endpoint. The auth forms are presentation only; no credentials are sent, saved, or authenticated. CSV uploads are validated and summarized but are not imported or retained.
+**Implemented:** a React login and registration interface with client-side validation and mode switching, a FastAPI health endpoint, SQLite persistence, Account CRUD endpoints, a CSV inspection endpoint, and a CSV cleaning preview endpoint. The auth forms are presentation only; no credentials are sent, saved, or authenticated. CSV uploads are validated and processed for reports/previews but are not imported or retained beyond the request.
 
 **Planned:** account data ingestion, prioritization and explainability, model training and inference, dashboard visualizations, authentication, and production deployment. These features are not available yet.
 
@@ -109,6 +109,7 @@ The backend initializes the SQLite schema on application startup. From `backend/
 | `PUT` | `/accounts/{account_id}` | `200` | Replaces an account. Missing accounts return `404`; duplicate websites return `409`. |
 | `DELETE` | `/accounts/{account_id}` | `204` | Deletes an account and returns no response body. Missing accounts return `404`. |
 | `POST` | `/datasets/upload` | `200` | Inspects one CSV upload and returns a validation and summary report. Does not store or import rows. |
+| `POST` | `/datasets/clean` | `200` | Cleans a CSV in memory/temporary resources and returns a processing report and up to five cleaned records. Does not persist records. |
 
 Account create and update requests accept `company_name` (required), `industry`, `website`, `employee_count`, `annual_revenue`, and `country_region`. Optional fields may be null or omitted. PUT is a full replacement: omitted optional fields are reset to null. Blank company names, negative numeric values, malformed IDs, and non-positive IDs return `422`; a positive ID with no matching account returns `404`. Duplicate non-null websites return `409` with `{"detail":{"code":"account_conflict","message":"An account with this website/domain already exists."}}`. Missing records return a `detail` object with code `account_not_found`. Responses include the stored fields, integer ID, and creation/update timestamps. The list endpoint currently returns every account without pagination. No prediction or analytics API exists yet.
 
@@ -117,6 +118,39 @@ Account create and update requests accept `company_name` (required), `industry`,
 `POST /datasets/upload` accepts one multipart field named `file`. The filename must end in `.csv` and the content must be valid UTF-8 CSV; the request's MIME type is not used as proof of file type. The CSV file limit is 10 MiB, the complete multipart request limit is 10 MiB plus 64 KiB for boundaries and headers, the parser accepts at most 2,000 columns, and an individual parsed field may contain at most 131,072 Unicode characters (128 Ki characters). Empty files, missing or duplicate headers, malformed rows, invalid UTF-8, overlong fields, and files without data rows return a structured error. Unsupported filename extensions return `415`, oversized files or request bodies return `413`, and invalid CSV returns `400` (the column limit returns `422`).
 
 The ASGI request-size guard runs before FastAPI parses multipart data. It checks `Content-Length` when present, then independently counts actual ASGI body bytes, so missing or misleading lengths do not bypass the limit. It rejects a declared length above the limit after the bounded body read, and rejects actual bytes as soon as they cross the limit. The guard spools request bytes to a temporary file after a 64 KiB in-memory threshold. A single ASGI body message may already have been allocated by the ASGI server before the guard can inspect it; configure the server or reverse proxy with compatible body limits for protection at the network edge as well. Starlette's multipart parser uses a spooled temporary file for uploaded files; the guard closes its request spool, the route closes the resulting `UploadFile`, and Starlette closes parser-created files on parsing errors.
+
+### CSV cleaning and preprocessing
+
+`POST /datasets/clean` accepts the same multipart `file` field, CSV format, 10 MiB file cap, request-body guard, 2,000-column limit, and 131,072-character field limit as `/datasets/upload`. It reuses the CSV validator and bounded upload reader. No dataset or cleaned rows are written to the accounts database.
+
+Example PowerShell request:
+
+```powershell
+curl.exe -X POST "http://127.0.0.1:8000/datasets/clean" `
+  -F "file=@accounts.csv;type=text/csv"
+```
+
+Column names are trimmed, lowercased, whitespace/hyphen runs become `_`, and repeated underscores collapse. The response includes the original-to-normalized mapping. Empty normalized names and collisions return `422`. Every cell is trimmed. Empty strings and case-insensitive `null`, `none`, `n/a`, and `nan` become JSON `null`; `NA` is preserved. Thus a revenue value of `NaN` is treated as missing, while `Infinity` and `-Infinity` are invalid numeric values. `company_name` values that become missing are counted as invalid. `employee_count` must be a whole, nonnegative integer no greater than `9,223,372,036,854,775,807` and is returned as an integer when valid. This maximum matches SQLite's signed 64-bit `INTEGER` range used by the Account model; conversion is bounded by checking decimal digits before calling `int()`. `annual_revenue` must parse as a finite, nonnegative decimal; valid values remain trimmed strings to preserve precision. Invalid numeric values and empty company names are retained in cleaned records unless removed as duplicate cleaned rows; they are counted and reported with up to five row/value/reason examples per column, and are not replaced. `website` and other text fields are only trimmed. Unknown columns are preserved.
+
+Duplicate detection compares records after these cleaning and type-validation transformations; duplicate records after the first are excluded from the cleaned count and preview. Counts for missing and invalid values apply to retained cleaned records. Blank physical lines are ignored by the shared CSV parser. Invalid example row numbers are 1-based data-record numbers, excluding the header and blank lines. `status` is `completed` only when retained records have no invalid values; otherwise it is `completed_with_errors`. The preview is limited to five retained records. Invalid examples are also bounded to five per column, with values truncated to 160 characters.
+
+Example response for a CSV with `Company Name,Employee-Count` and `Acme,12`:
+
+```json
+{
+  "original_rows": 1,
+  "cleaned_rows": 1,
+  "original_columns": 2,
+  "cleaned_columns": 2,
+  "duplicate_rows_removed": 0,
+  "missing_values": {"company_name": 0, "employee_count": 0},
+  "invalid_values": {"company_name": 0, "employee_count": 0},
+  "invalid_examples": {},
+  "column_mapping": {"Company Name": "company_name", "Employee-Count": "employee_count"},
+  "status": "completed",
+  "preview": [{"company_name": "Acme", "employee_count": 12}]
+}
+```
 
 Successful reports contain `original_filename`, `rows`, `columns`, `column_names`, `column_types`, `preview`, `missing_values`, and `duplicate_rows`. Type inference reports `integer`, `number`, `boolean`, `string`, or `empty`; blank or whitespace-only cells count as missing and appear as JSON `null` in the preview. Duplicate rows count repeated occurrences after the first. The preview contains at most five rows. Uploads and rows are not retained beyond the request and are never inserted into the Account table. The request spool and temporary SQLite duplicate index may write transient data to the operating system's temporary storage and are closed when processing ends.
 
@@ -165,7 +199,7 @@ Invoke-RestMethod -Uri "http://127.0.0.1:8000/accounts/$($account.id)"
 
 ## Data and privacy
 
-No dataset is bundled. CSV uploads are parsed for a transient validation report only; uploaded files and rows are not retained beyond the request or imported, though temporary request and duplicate-index files may briefly contain upload data on the operating system's temporary storage. Do not upload private customer data without authorization, and do not commit private account data, credentials, or tokens. Future data ingestion must document dataset provenance, permitted use, fields, retention, and privacy handling.
+No dataset is bundled. CSV uploads can be inspected or cleaned; cleaning returns a processing report and at most five cleaned preview records. Uploaded and cleaned datasets are not permanently stored or imported. The request spool and duplicate-detection SQLite index may briefly contain uploaded data in operating-system temporary storage and are closed after processing. Do not upload private customer data without authorization, and do not commit private account data, credentials, or tokens. Future data ingestion must document dataset provenance, permitted use, fields, retention, and privacy handling.
 
 ## Machine-learning methodology
 
@@ -200,4 +234,4 @@ Deployment is not configured. Add deployment instructions and URLs only after a 
 
 ## Limitations and future improvements
 
-The application currently has a frontend-only login and registration interface, SQLite Account persistence and CRUD endpoints, a database-aware health endpoint, and transient CSV inspection. It has no authentication service, CSV-to-account import, trained model, dashboard, or production deployment. Future work should add these capabilities incrementally, with real data, appropriate validation, and clear explanations.
+The application currently has a frontend-only login and registration interface, SQLite Account persistence and CRUD endpoints, a database-aware health endpoint, CSV inspection, and transient CSV cleaning/preprocessing. It has no authentication service, CSV-to-account import, trained model, dashboard, or production deployment. Future work should add these capabilities incrementally, with real data, appropriate validation, and clear explanations.
