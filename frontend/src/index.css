@@ -275,6 +275,7 @@ a { color: inherit; }
 .submit-button:active { transform: translateY(0); }
 .submit-button svg { width: 17px; height: 17px; fill: none; stroke: currentColor; stroke-width: 1.6; stroke-linecap: round; stroke-linejoin: round; }
 .form-notice { margin: -5px 0 0; padding: 10px 12px; border: 1px solid #d9d6ff; border-radius: 8px; color: #4843a7; background: #f5f4ff; font-size: 11px; line-height: 1.5; }
+.form-notice--error { border-color: #f2c6cd; color: #a52f45; background: #fff5f6; }
 .auth-switch { margin: 7px 0 0; color: #7c8195; text-align: center; font-size: 12px; }
 .auth-switch a { color: #5b54e8; font-weight: 650; text-decoration: none; }
 .auth-switch a:hover { color: #3f38ca; text-decoration: underline; text-underline-offset: 3px; }

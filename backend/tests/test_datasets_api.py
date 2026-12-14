@@ -3,6 +3,7 @@ import unittest
 import asyncio
 import csv
 import threading
+from types import SimpleNamespace
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from unittest.mock import patch
@@ -47,10 +48,26 @@ class DatasetUploadApiTests(unittest.TestCase):
             "app.main.check_database_connection",
             side_effect=lambda: check_database_connection(cls.engine),
         )
+        cls.bootstrap_patch = patch("app.main.bootstrap_legacy_owner")
+        cls.rate_key_patch = patch.dict(
+            "os.environ",
+            {"INTENTIQ_RATE_LIMIT_HMAC_KEY": "test-only-rate-limit-hmac-key-0123456789"},
+        )
         cls.initialize_patch.start()
         cls.connection_patch.start()
+        cls.bootstrap_patch.start()
+        cls.rate_key_patch.start()
         cls.client = TestClient(app)
         cls.client.__enter__()
+        registration = cls.client.post("/auth/register", json={
+            "display_name": "Dataset Test User",
+            "email": "datasets-test@example.test",
+            "password": "test-password-strong-1",
+        })
+        if registration.status_code != 201:
+            raise AssertionError(registration.text)
+        cls.test_user_id = registration.json()["user"]["id"]
+        cls.client.headers.update({"Authorization": f"Bearer {registration.json()['access_token']}"})
 
     @classmethod
     def tearDownClass(cls):
@@ -58,6 +75,8 @@ class DatasetUploadApiTests(unittest.TestCase):
         app.dependency_overrides.clear()
         app.dependency_overrides.update(cls.previous_overrides)
         cls.connection_patch.stop()
+        cls.bootstrap_patch.stop()
+        cls.rate_key_patch.stop()
         cls.initialize_patch.stop()
         cls.engine.dispose()
         cls.temp_dir.cleanup()
@@ -417,14 +436,15 @@ class DatasetUploadApiTests(unittest.TestCase):
 
         with self.session_factory() as session:
             valid = TrackedUpload(b"company_name\nAcme\n")
-            result = asyncio.run(import_dataset(valid, session))
+            current = SimpleNamespace(user=SimpleNamespace(id=self.test_user_id))
+            result = asyncio.run(import_dataset(valid, current, session))
             self.assertEqual(result["cleaned_rows"], 1)
             self.assertTrue(valid.closed)
 
         with self.session_factory() as session:
             invalid = TrackedUpload(b'company_name\n"unterminated\n')
             with self.assertRaises(HTTPException):
-                asyncio.run(import_dataset(invalid, session))
+                asyncio.run(import_dataset(invalid, current, session))
             self.assertTrue(invalid.closed)
 
     def test_dataset_list_detail_records_pagination_and_delete(self):
@@ -483,9 +503,21 @@ class DatasetUploadApiTests(unittest.TestCase):
             )
             initialize_database(engine)
             ordinary_sessions = sessionmaker(bind=engine)
+            with ordinary_sessions() as session:
+                from app.database.models import User
+                owner = User(email="concurrency@example.test", display_name="Concurrency Test", password_hash="test-hash")
+                session.add(owner)
+                session.flush()
+                owner_user_id = owner.id
+                session.commit()
             for index in range(19):
                 with ordinary_sessions() as session:
-                    persist_cleaned_dataset(session, f"company_name\nSeed {index}\n".encode(), "seed.csv")
+                    persist_cleaned_dataset(
+                        session,
+                        f"company_name\nSeed {index}\n".encode(),
+                        "seed.csv",
+                        owner_user_id=owner_user_id,
+                    )
 
             dataset_lock_acquired = threading.Event()
             competing_begin_attempted = threading.Event()
@@ -520,6 +552,7 @@ class DatasetUploadApiTests(unittest.TestCase):
                             session,
                             f"company_name\n{role.title()} Company\n".encode(),
                             f"{role}.csv",
+                            owner_user_id=owner_user_id,
                         )
                         return "created", result["id"]
                     except DatasetLimitError as error:

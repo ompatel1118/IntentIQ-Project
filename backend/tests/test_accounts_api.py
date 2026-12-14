@@ -38,10 +38,26 @@ class AccountApiTests(unittest.TestCase):
             "app.main.check_database_connection",
             side_effect=lambda: check_database_connection(cls.engine),
         )
+        cls.bootstrap_patch = patch("app.main.bootstrap_legacy_owner")
+        cls.rate_key_patch = patch.dict(
+            "os.environ",
+            {"INTENTIQ_RATE_LIMIT_HMAC_KEY": "test-only-rate-limit-hmac-key-0123456789"},
+        )
         cls.initialize_patch.start()
         cls.connection_patch.start()
+        cls.bootstrap_patch.start()
+        cls.rate_key_patch.start()
         cls.client = TestClient(app)
         cls.client.__enter__()
+        registration = cls.client.post("/auth/register", json={
+            "display_name": "Accounts Test User",
+            "email": "accounts-test@example.test",
+            "password": "test-password-strong-1",
+        })
+        if registration.status_code != 201:
+            raise AssertionError(registration.text)
+        cls.test_user_id = registration.json()["user"]["id"]
+        cls.client.headers.update({"Authorization": f"Bearer {registration.json()['access_token']}"})
 
     @classmethod
     def tearDownClass(cls):
@@ -49,6 +65,8 @@ class AccountApiTests(unittest.TestCase):
         app.dependency_overrides.clear()
         app.dependency_overrides.update(cls.previous_overrides)
         cls.connection_patch.stop()
+        cls.bootstrap_patch.stop()
+        cls.rate_key_patch.stop()
         cls.initialize_patch.stop()
         cls.engine.dispose()
         cls.temp_dir.cleanup()

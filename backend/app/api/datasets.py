@@ -1,6 +1,7 @@
+from typing import Annotated
 import json
 
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Path, Query, UploadFile, status
 from starlette.concurrency import run_in_threadpool
 from sqlalchemy import func, select
 from sqlalchemy.exc import SQLAlchemyError
@@ -19,6 +20,7 @@ from app.api.schemas import (
 )
 from app.database.models import Dataset, DatasetRecord
 from app.database.session import get_db
+from app.services.authentication import AuthenticatedUser, get_current_user
 from app.services.csv_inspection import (
     MAX_UPLOAD_BYTES,
     CsvInspectionError,
@@ -39,7 +41,11 @@ from app.services.feature_engineering import (
     generate_dataset_features,
 )
 
-router = APIRouter(prefix="/datasets", tags=["datasets"])
+router = APIRouter(
+    prefix="/datasets",
+    tags=["datasets"],
+    dependencies=[Depends(get_current_user)],
+)
 READ_CHUNK_BYTES = 64 * 1024
 
 
@@ -94,12 +100,19 @@ async def clean_dataset(file: UploadFile = File(...)) -> CsvCleanReport:
 @router.post("", response_model=DatasetImportResponse, status_code=status.HTTP_201_CREATED)
 async def import_dataset(
     file: UploadFile = File(...),
+    current: AuthenticatedUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> DatasetImportResponse:
     try:
         content = await _read_upload(file)
         try:
-            return await run_in_threadpool(persist_cleaned_dataset, db, content, file.filename or "")
+            return await run_in_threadpool(
+                persist_cleaned_dataset,
+                db,
+                content,
+                file.filename or "",
+                current.user.id,
+            )
         except (CsvInspectionError, DataCleaningError, DatasetLimitError) as error:
             _raise_csv_error(error)
         except DatasetStoreError as error:
@@ -115,12 +128,20 @@ async def import_dataset(
 def list_datasets(
     limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    current: AuthenticatedUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> DatasetListResponse:
     try:
-        total = db.scalar(select(func.count()).select_from(Dataset)) or 0
+        owner_filter = Dataset.owner_user_id == current.user.id
+        total = db.scalar(
+            select(func.count()).select_from(Dataset).where(owner_filter)
+        ) or 0
         datasets = db.scalars(
-            select(Dataset).order_by(Dataset.created_at.desc(), Dataset.id.desc()).limit(limit).offset(offset)
+            select(Dataset)
+            .where(owner_filter)
+            .order_by(Dataset.created_at.desc(), Dataset.id.desc())
+            .limit(limit)
+            .offset(offset)
         ).all()
         return DatasetListResponse(
             items=[
@@ -147,12 +168,18 @@ def list_datasets(
 
 @router.get("/{dataset_id}/records", response_model=DatasetRecordsResponse)
 def list_dataset_records(
-    dataset_id: int,
+    dataset_id: Annotated[int, Path(gt=0)],
     limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
+    current: AuthenticatedUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> DatasetRecordsResponse:
-    dataset = db.get(Dataset, dataset_id)
+    dataset = db.scalar(
+        select(Dataset).where(
+            Dataset.id == dataset_id,
+            Dataset.owner_user_id == current.user.id,
+        )
+    )
     if dataset is None:
         raise HTTPException(404, detail={"code": "dataset_not_found", "message": "Dataset not found."})
     total = db.scalar(
@@ -178,9 +205,15 @@ def list_dataset_records(
 
 
 @router.get("/{dataset_id}/features", response_model=FeatureEngineeringResponse)
-def get_dataset_features(dataset_id: int, db: Session = Depends(get_db)) -> FeatureEngineeringResponse:
+def get_dataset_features(
+    dataset_id: Annotated[int, Path(gt=0)],
+    current: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> FeatureEngineeringResponse:
     try:
-        return FeatureEngineeringResponse.model_validate(generate_dataset_features(db, dataset_id))
+        return FeatureEngineeringResponse.model_validate(
+            generate_dataset_features(db, dataset_id, owner_user_id=current.user.id)
+        )
     except FeatureDatasetNotFound as error:
         raise HTTPException(
             404,
@@ -200,13 +233,14 @@ def get_dataset_features(dataset_id: int, db: Session = Depends(get_db)) -> Feat
 
 @router.get("/{dataset_id}/analytics", response_model=DatasetAnalyticsResponse)
 def get_dataset_analytics(
-    dataset_id: int,
+    dataset_id: Annotated[int, Path(gt=0)],
     limit: int = Query(default=10, ge=1, le=25),
+    current: AuthenticatedUser = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> DatasetAnalyticsResponse:
     try:
         return DatasetAnalyticsResponse.model_validate(
-            generate_dataset_analytics(db, dataset_id, limit)
+            generate_dataset_analytics(db, dataset_id, limit, owner_user_id=current.user.id)
         )
     except FeatureDatasetNotFound as error:
         raise HTTPException(
@@ -226,17 +260,30 @@ def get_dataset_analytics(
 
 
 @router.get("/{dataset_id}", response_model=DatasetSummary)
-def get_dataset(dataset_id: int, db: Session = Depends(get_db)) -> DatasetSummary:
-    dataset = db.get(Dataset, dataset_id)
+def get_dataset(
+    dataset_id: Annotated[int, Path(gt=0)],
+    current: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> DatasetSummary:
+    dataset = db.scalar(
+        select(Dataset).where(
+            Dataset.id == dataset_id,
+            Dataset.owner_user_id == current.user.id,
+        )
+    )
     if dataset is None:
         raise HTTPException(404, detail={"code": "dataset_not_found", "message": "Dataset not found."})
     return DatasetSummary.model_validate(decode_summary(dataset))
 
 
 @router.delete("/{dataset_id}", status_code=status.HTTP_204_NO_CONTENT)
-def remove_dataset(dataset_id: int, db: Session = Depends(get_db)) -> None:
+def remove_dataset(
+    dataset_id: Annotated[int, Path(gt=0)],
+    current: AuthenticatedUser = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> None:
     try:
-        if not delete_dataset(db, dataset_id):
+        if not delete_dataset(db, dataset_id, current.user.id):
             raise HTTPException(404, detail={"code": "dataset_not_found", "message": "Dataset not found."})
     except DatasetStoreError as error:
         raise HTTPException(500, detail={"code": "dataset_storage_error", "message": "The dataset could not be deleted."}) from error

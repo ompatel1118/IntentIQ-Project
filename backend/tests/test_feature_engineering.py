@@ -44,9 +44,25 @@ class FeatureEngineeringTests(unittest.TestCase):
             "app.main.initialize_database",
             side_effect=lambda: initialize_database(cls.engine),
         )
+        cls.bootstrap_patch = patch("app.main.bootstrap_legacy_owner")
+        cls.rate_key_patch = patch.dict(
+            "os.environ",
+            {"INTENTIQ_RATE_LIMIT_HMAC_KEY": "test-only-rate-limit-hmac-key-0123456789"},
+        )
         cls.initialize_patch.start()
+        cls.bootstrap_patch.start()
+        cls.rate_key_patch.start()
         cls.client = TestClient(app)
         cls.client.__enter__()
+        registration = cls.client.post("/auth/register", json={
+            "display_name": "Feature Test User",
+            "email": "features-test@example.test",
+            "password": "test-password-strong-1",
+        })
+        if registration.status_code != 201:
+            raise AssertionError(registration.text)
+        cls.test_user_id = registration.json()["user"]["id"]
+        cls.client.headers.update({"Authorization": f"Bearer {registration.json()['access_token']}"})
 
     @classmethod
     def tearDownClass(cls):
@@ -54,6 +70,8 @@ class FeatureEngineeringTests(unittest.TestCase):
         app.dependency_overrides.clear()
         app.dependency_overrides.update(cls.previous_overrides)
         cls.initialize_patch.stop()
+        cls.bootstrap_patch.stop()
+        cls.rate_key_patch.stop()
         cls.engine.dispose()
         cls.temp_dir.cleanup()
 
@@ -66,6 +84,7 @@ class FeatureEngineeringTests(unittest.TestCase):
     def create_dataset(self, columns, records):
         with self.session_factory() as session:
             dataset = Dataset(
+                owner_user_id=self.test_user_id,
                 original_filename="features.csv",
                 original_rows=len(records),
                 cleaned_rows=len(records),

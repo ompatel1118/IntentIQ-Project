@@ -84,9 +84,13 @@ def generate_dataset_features(
     dataset_id: int,
     *,
     distribution_limit: int | None = None,
+    owner_user_id: int | None = None,
 ) -> dict[str, Any]:
     """Calculate deterministic features, optionally adding bounded analytics distributions."""
-    dataset = db.get(Dataset, dataset_id)
+    dataset_query = select(Dataset).where(Dataset.id == dataset_id)
+    if owner_user_id is not None:
+        dataset_query = dataset_query.where(Dataset.owner_user_id == owner_user_id)
+    dataset = db.scalar(dataset_query)
     if dataset is None:
         raise FeatureDatasetNotFound(dataset_id)
 
@@ -354,7 +358,18 @@ def generate_dataset_features(
     return report
 
 
-def generate_dataset_analytics(db: Session, dataset_id: int, limit: int = 10) -> dict[str, Any]:
+def generate_dataset_analytics(
+    db: Session,
+    dataset_id: int,
+    limit: int = 10,
+    *,
+    owner_user_id: int | None = None,
+) -> dict[str, Any]:
     """Calculate dataset-scoped descriptive analytics in the same bounded record scan."""
-    report = generate_dataset_features(db, dataset_id, distribution_limit=limit)
+    report = generate_dataset_features(
+        db,
+        dataset_id,
+        distribution_limit=limit,
+        owner_user_id=owner_user_id,
+    )
     return report["analytics"] | {"dataset_id": report["dataset_id"]}

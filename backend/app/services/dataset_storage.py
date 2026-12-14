@@ -41,12 +41,19 @@ def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
 
 
-def persist_cleaned_dataset(db: Session, content: bytes, filename: str) -> dict[str, Any]:
+def persist_cleaned_dataset(
+    db: Session,
+    content: bytes,
+    filename: str,
+    owner_user_id: int,
+) -> dict[str, Any]:
     """Persist a completely cleaned dataset atomically, retaining only bounded batches in memory."""
     try:
         # Serialize dataset-count checks with imports across SQLite connections.
         db.execute(text("BEGIN IMMEDIATE"))
-        dataset_count = db.scalar(select(func.count()).select_from(Dataset)) or 0
+        dataset_count = db.scalar(
+            select(func.count()).select_from(Dataset).where(Dataset.owner_user_id == owner_user_id)
+        ) or 0
         if dataset_count >= MAX_STORED_DATASETS:
             raise DatasetLimitError(
                 409,
@@ -55,6 +62,7 @@ def persist_cleaned_dataset(db: Session, content: bytes, filename: str) -> dict[
             )
 
         dataset = Dataset(
+            owner_user_id=owner_user_id,
             original_filename=sanitize_filename(filename),
             original_rows=0,
             cleaned_rows=0,
@@ -140,10 +148,15 @@ def decode_summary(dataset: Dataset) -> dict[str, Any]:
     }
 
 
-def delete_dataset(db: Session, dataset_id: int) -> bool:
+def delete_dataset(db: Session, dataset_id: int, owner_user_id: int) -> bool:
     try:
         db.execute(text("BEGIN IMMEDIATE"))
-        dataset = db.get(Dataset, dataset_id)
+        dataset = db.scalar(
+            select(Dataset).where(
+                Dataset.id == dataset_id,
+                Dataset.owner_user_id == owner_user_id,
+            )
+        )
         if dataset is None:
             db.rollback()
             return False

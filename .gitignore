@@ -26,6 +26,7 @@ __pycache__/
 *.sqlite3
 
 # Generated ML artifacts and temporary files
+ml_artifacts/
 *.joblib
 *.pkl
 *.pickle

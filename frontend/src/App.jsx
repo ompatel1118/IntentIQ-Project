@@ -1,4 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import Dashboard from './pages/Dashboard.jsx'
+import { api, clearAccessToken, setAccessToken } from './services/api.js'
 
 const initialValues = { name: '', email: '', password: '', confirmPassword: '' }
 
@@ -74,11 +76,12 @@ function Field({ id, label, type = 'text', value, onChange, error, placeholder, 
   )
 }
 
-export default function App() {
+function LoginScreen({ onAuthenticated, sessionMessage }) {
   const [mode, setMode] = useState('login')
   const [values, setValues] = useState(initialValues)
   const [errors, setErrors] = useState({})
   const [message, setMessage] = useState('')
+  const [submitting, setSubmitting] = useState(false)
   const [visible, setVisible] = useState({ password: false, confirmPassword: false })
   const isSignup = mode === 'signup'
 
@@ -105,7 +108,7 @@ export default function App() {
     const nextErrors = {}
     if (isSignup && values.name.trim().length < 2) nextErrors.name = 'Enter your name (at least 2 characters).'
     if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(values.email.trim())) nextErrors.email = 'Enter a valid email address.'
-    if (values.password.length < 8) nextErrors.password = 'Use at least 8 characters for your password.'
+    if (isSignup && Array.from(values.password).length < 12) nextErrors.password = 'Use at least 12 characters for your password.'
     if (isSignup && !values.confirmPassword) nextErrors.confirmPassword = 'Confirm your password.'
     else if (isSignup && values.confirmPassword !== values.password) nextErrors.confirmPassword = 'Your passwords do not match.'
     setErrors(nextErrors)
@@ -116,7 +119,18 @@ export default function App() {
     event.preventDefault()
     setMessage('')
     if (!validate()) return
-    setMessage('Your details look good. Authentication is not connected yet.')
+    setSubmitting(true)
+    const request = isSignup
+      ? api.register({ display_name: values.name.trim(), email: values.email.trim(), password: values.password })
+      : api.login({ email: values.email.trim(), password: values.password })
+    request
+      .then((session) => {
+        setAccessToken(session.access_token)
+        setValues(initialValues)
+        onAuthenticated(session)
+      })
+      .catch((error) => setMessage(error.message || 'Authentication failed. Please try again.'))
+      .finally(() => setSubmitting(false))
   }
 
   function passwordToggle(field, label) {
@@ -149,16 +163,17 @@ export default function App() {
             <form className="auth-form" onSubmit={handleSubmit} noValidate>
               {isSignup && <Field id="name" label="Full name" value={values.name} onChange={updateValue} error={errors.name} placeholder="Alex Morgan" autoComplete="name" required />}
               <Field id="email" label="Work email" type="email" value={values.email} onChange={updateValue} error={errors.email} placeholder="you@company.com" autoComplete="email" required />
-              <Field id="password" label="Password" type={visible.password ? 'text' : 'password'} value={values.password} onChange={updateValue} error={errors.password} placeholder="At least 8 characters" autoComplete={isSignup ? 'new-password' : 'current-password'} minLength={8} required trailing={passwordToggle('password', 'password')} />
+              <Field id="password" label="Password" type={visible.password ? 'text' : 'password'} value={values.password} onChange={updateValue} error={errors.password} placeholder={isSignup ? 'At least 12 characters' : 'Your password'} autoComplete={isSignup ? 'new-password' : 'current-password'} minLength={isSignup ? 12 : undefined} required trailing={passwordToggle('password', 'password')} />
               {isSignup && <Field id="confirmPassword" label="Confirm password" type={visible.confirmPassword ? 'text' : 'password'} value={values.confirmPassword} onChange={updateValue} error={errors.confirmPassword} placeholder="Re-enter your password" autoComplete="new-password" required trailing={passwordToggle('confirmPassword', 'confirm password')} />}
 
-              {!isSignup && <div className="form-options"><label className="remember-option"><input type="checkbox" /> <span>Remember me</span></label><span className="future-link" title="Password recovery will be available with authentication">Forgot password?</span></div>}
+              {!isSignup && <div className="form-options"><span className="session-duration">Sessions expire after 12 hours.</span><span className="future-link" title="Password recovery is not implemented yet">Forgot password?</span></div>}
 
-              <button className="submit-button" type="submit">
-                <span>{isSignup ? 'Create account' : 'Sign in'}</span>
+              <button className="submit-button" type="submit" disabled={submitting}>
+                <span>{submitting ? (isSignup ? 'Creating account…' : 'Signing in…') : (isSignup ? 'Create account' : 'Sign in')}</span>
                 <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 10h11M10 5l5 5-5 5" /></svg>
               </button>
-              {message && <p className="form-notice" role="status">{message}</p>}
+              {sessionMessage && <p className="form-notice" role="status">{sessionMessage}</p>}
+              {message && <p className="form-notice form-notice--error" role="alert">{message}</p>}
               <p className="auth-switch">
                 {isSignup ? 'Already have an account?' : 'New to IntentIQ?'}{' '}
                 <a href={isSignup ? '#login' : '#signup'} onClick={(event) => { event.preventDefault(); switchMode(isSignup ? 'login' : 'signup') }}>
@@ -167,10 +182,47 @@ export default function App() {
               </p>
             </form>
           </div>
-          <div className="form-bottom"><span className="secure-dot" /> Credentials are not sent or saved; authentication is not connected.</div>
+          <div className="form-bottom"><span className="secure-dot" /> Passwords are hashed by the API and never saved in this browser.</div>
         </section>
       </div>
       <p className="page-caption">INTENTIQ <span>·</span> BUSINESS SIGNALS, CLEARER DECISIONS</p>
     </main>
   )
+}
+
+export default function App() {
+  const [session, setSession] = useState(null)
+  const [sessionMessage, setSessionMessage] = useState('')
+
+  useEffect(() => {
+    function handleSessionExpired() {
+      clearAccessToken()
+      setSession(null)
+      setSessionMessage('Your session expired. Sign in again to continue.')
+    }
+    window.addEventListener('intentiq:session-expired', handleSessionExpired)
+    return () => window.removeEventListener('intentiq:session-expired', handleSessionExpired)
+  }, [])
+
+  useEffect(() => {
+    if (!session?.expires_at) return undefined
+    const delay = Math.max(Date.parse(session.expires_at) - Date.now(), 0)
+    const timer = window.setTimeout(() => {
+      clearAccessToken()
+      setSession(null)
+      setSessionMessage('Your session expired. Sign in again to continue.')
+    }, delay)
+    return () => window.clearTimeout(timer)
+  }, [session])
+
+  async function signOut() {
+    try { await api.logout() } catch { /* Clear the browser token even if the API is unreachable. */ }
+    clearAccessToken()
+    setSession(null)
+    setSessionMessage('You signed out.')
+  }
+
+  return session
+    ? <Dashboard user={session.user} onLogout={signOut} />
+    : <LoginScreen onAuthenticated={(nextSession) => { setSession(nextSession); setSessionMessage('') }} sessionMessage={sessionMessage} />
 }
